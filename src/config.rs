@@ -538,6 +538,17 @@ impl Config {
         }
     }
 
+    pub fn has_strict_service_routes(&self) -> bool {
+        self.rooms.iter().any(|room| {
+            let route = self.route_for(room);
+            ["public", "trusted"]
+                .into_iter()
+                .any(|tier| route.ref_for_tier(tier).trim().starts_with("svc:"))
+                || ((route.screen_mentions || route.screen_solicited)
+                    && self.guard_ref.trim().starts_with("svc:"))
+        })
+    }
+
     pub fn load_secret_file(path: &Path, label: &str) -> Result<String, AppError> {
         #[cfg(unix)]
         {
@@ -781,7 +792,10 @@ mod tests {
         let uid = xmsg::client::current_uid();
 
         // Zero matches
-        assert_eq!(discover_managed_socket_dir(parent.path(), uid).unwrap(), None);
+        assert_eq!(
+            discover_managed_socket_dir(parent.path(), uid).unwrap(),
+            None
+        );
 
         // One match
         let dir1 = parent.path().join(format!("xmsg-{uid}-111111111111"));
@@ -802,9 +816,8 @@ mod tests {
             owner_mxid = "@owner:example.org"
             guard_ref = "genie-guard"
         "#;
-        let cfg =
-            Config::from_toml_str_with_env(toml_str, Some(parent.path().to_str().unwrap()))
-                .unwrap();
+        let cfg = Config::from_toml_str_with_env(toml_str, Some(parent.path().to_str().unwrap()))
+            .unwrap();
         assert_eq!(cfg.xmsg_socket, dir1);
 
         // Two matches -> refusal naming all candidates and telling user to set xmsg_socket

@@ -170,7 +170,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut svc_inbox = matrix_xmsg::xmsg::ReconnectingSvcInbox::new(
         matrix_xmsg::xmsg::client_options(&config, &config.service_name),
-    );
+    )
+    .with_strict_service_routes(config.has_strict_service_routes());
     if !xmsg_socket_explicit {
         let resolver_cfg = config.clone();
         svc_inbox = svc_inbox.with_socket_resolver(std::sync::Arc::new(move || {

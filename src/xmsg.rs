@@ -3,7 +3,7 @@ use crate::error::AppError;
 pub use ::xmsg::client::ReplyRecord;
 use ::xmsg::client::{
     current_uid, validate_service_name, AgentClient, ClientError, ClientOptions, Delivery,
-    ListQuery, RegisteredService,
+    ListQuery, RegisteredService, CAP_STRICT_SERVICE_SEND,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -347,6 +347,7 @@ pub struct ReconnectingSvcInbox {
     max_backoff: Duration,
     current_backoff: Duration,
     socket_resolver: Option<SocketResolver>,
+    strict_service_routes: bool,
 }
 
 impl ReconnectingSvcInbox {
@@ -360,7 +361,13 @@ impl ReconnectingSvcInbox {
             max_backoff: Duration::from_secs(30),
             current_backoff: min_backoff,
             socket_resolver: None,
+            strict_service_routes: false,
         }
+    }
+
+    pub fn with_strict_service_routes(mut self, configured: bool) -> Self {
+        self.strict_service_routes = configured;
+        self
     }
 
     pub fn with_socket_resolver(mut self, resolver: SocketResolver) -> Self {
@@ -403,6 +410,12 @@ impl SvcInbox for ReconnectingSvcInbox {
             }
             match register_with_client(self.options.clone(), self.client.clone()).await {
                 Ok(inbox) => {
+                    if self.strict_service_routes
+                        && !inbox.service.supports_capability(CAP_STRICT_SERVICE_SEND)
+                    {
+                        tracing::warn!(capability = CAP_STRICT_SERVICE_SEND,
+                            "Configured strict xmsg routes need a capability the local daemon did not advertise. Upgrade the local xmsg daemon.");
+                    }
                     if let Some(address) = inbox.address() {
                         tracing::info!("Registered on xmsg as {address}");
                     }

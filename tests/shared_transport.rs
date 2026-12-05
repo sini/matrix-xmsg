@@ -702,3 +702,45 @@ async fn bare_strict_service_requires_complete_unique_exact_discovery() {
         registration.abort();
     }
 }
+
+#[tokio::test]
+async fn startup_warns_for_strict_routes_without_an_advertised_capability() {
+    use matrix_xmsg::xmsg::ReconnectingSvcInbox;
+    use tracing::instrument::WithSubscriber;
+
+    for (strict, advertised, warns) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let dir = private_dir();
+        let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(register.accept().await.unwrap().0);
+            let mut hello = json!({"status":"ok","node":"fixture","address":"matrix-xmsg@fixture"});
+            if advertised {
+                hello["capabilities"] = json!(["strict_service_send"]);
+            }
+            exchange(&mut stream, hello).await;
+            exchange(&mut stream, json!({"action":"timeout"})).await;
+        });
+        let (writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let mut inbox =
+            ReconnectingSvcInbox::new(options(dir.path())).with_strict_service_routes(strict);
+        assert!(inbox
+            .poll(0)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap()
+            .is_none());
+        use std::io::Read;
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        assert_eq!(log.contains("strict_service_send"), warns, "{log}");
+        server.await.unwrap();
+    }
+}
