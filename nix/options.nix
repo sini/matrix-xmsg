@@ -148,7 +148,7 @@
       expertRef = lib.mkOption {
         type = lib.types.str;
         default = "claude";
-        description = "The expert's xmsg address: a label, optionally with @<node>.";
+        description = "The expert's xmsg address: a label optionally qualified with @<node>, or svc:name@node for strict service delivery.";
       };
 
       expertRefs = lib.mkOption {
@@ -243,7 +243,8 @@
           The guard service's xmsg address: a bare name, `name@node`, or `null` when both
           `screenMentions` and `screenSolicited` are disabled across all rooms.
           Set `@node` when two guards are in view: a bare name then resolves `ambiguous`
-          and every guard check fails.
+          and every guard check fails. Use `svc:name@node` to opt a direct guard
+          into strict service delivery. Leave leaf-mailbox guards unprefixed.
         '';
       };
 

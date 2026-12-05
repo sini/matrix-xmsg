@@ -241,7 +241,7 @@ async fn outbound_guard_send_is_not_blocked_by_the_inbox_poll() {
         let frame = exchange(&mut BufReader::new(agent.accept().await.unwrap().0), json!({
             "status":"ok","message_id":"guard-request","address":"guard@fixture","outcome":"queued"
         })).await;
-        assert_eq!(frame["action"], "send");
+        assert_eq!(frame["action"], "send_service");
         assert_eq!(frame["to"], "guard@fixture");
         assert_eq!(frame["schema_version"], 2);
         agent_sent.send(()).unwrap();
@@ -250,7 +250,7 @@ async fn outbound_guard_send_is_not_blocked_by_the_inbox_poll() {
     let client = inbox.client();
     let poll = tokio::spawn(async move {
         let delivery = inbox.poll(1).await.unwrap().unwrap();
-        assert!(route_guard_reply("guard-request", &delivery, "guard@fixture").await);
+        assert!(route_guard_reply("guard-request", &delivery, "svc:guard@fixture").await);
         inbox
     });
     wait_for_poll.await.unwrap();
@@ -258,7 +258,7 @@ async fn outbound_guard_send_is_not_blocked_by_the_inbox_poll() {
     let verdict = tokio::time::timeout(
         Duration::from_secs(3),
         guard.check_guard(
-            "guard@fixture",
+            "svc:guard@fixture",
             &GuardEnvelope {
                 review_scope: None,
                 source: "fixture".into(),
@@ -565,4 +565,140 @@ service_name = "matrix-xmsg-test"
     assert_eq!(reg_frame["name"], "matrix-xmsg-test");
 
     child.kill().await.expect("kill matrix-xmsg");
+}
+
+#[tokio::test]
+async fn explicit_service_sends_never_fall_back_and_labels_keep_ordinary_delivery() {
+    let dir = private_dir();
+    let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+    let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let registration = tokio::spawn(hold_registration(register));
+    let mock = tokio::spawn(async move {
+        let strict = exchange(
+            &mut BufReader::new(agent.accept().await.unwrap().0),
+            json!({"status":"error","error":"bad_request"}),
+        )
+        .await;
+        assert_eq!(
+            strict,
+            json!({"action":"send_service","schema_version":2,
+            "to":"expert@fixture","text":"control","idempotency_key":"strict-key"})
+        );
+        let ordinary = exchange(
+            &mut BufReader::new(agent.accept().await.unwrap().0),
+            json!({"status":"ok","message_id":"sent","address":"instance@fixture","outcome":"queued"}),
+        ).await;
+        assert_eq!(
+            ordinary,
+            json!({"action":"send","schema_version":2,
+            "to":"expert@fixture","text":"instance","idempotency_key":"ordinary-key"})
+        );
+    });
+    let inbox = register_svc(options(dir.path())).await.unwrap();
+    let client = inbox.client();
+    let failure = client
+        .send_message_keyed("svc:expert@fixture", "", "control", "strict-key")
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("bad_request"));
+    client
+        .send_message_keyed("expert@fixture", "", "instance", "ordinary-key")
+        .await
+        .unwrap();
+    mock.await.unwrap();
+    registration.abort();
+}
+
+async fn hold_registration(register: UnixListener) {
+    let mut stream = BufReader::new(register.accept().await.unwrap().0);
+    exchange(
+        &mut stream,
+        json!({"status":"ok","node":"fixture","address":"matrix-xmsg@fixture"}),
+    )
+    .await;
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test]
+async fn bare_strict_service_requires_complete_unique_exact_discovery() {
+    let service = |node: &str| {
+        json!({
+            "address": format!("expert@{node}"), "node": node,
+            "kind": "service", "status": "live", "user": "fixture"
+        })
+    };
+    let label_collision = json!({
+        "address": "instance@fixture", "label": "expert", "node": "fixture",
+        "kind": "instance", "status": "live", "user": "fixture"
+    });
+    for (recipients, second_status, truncated, failure) in [
+        (
+            vec![service("fixture"), label_collision.clone()],
+            "ok",
+            false,
+            None,
+        ),
+        (
+            vec![service("fixture"), service("second")],
+            "ok",
+            false,
+            Some("ambiguous"),
+        ),
+        (vec![label_collision], "ok", false, Some("not_found")),
+        (
+            vec![service("fixture")],
+            "unreachable",
+            false,
+            Some("unavailable"),
+        ),
+        (vec![service("fixture")], "ok", true, Some("unavailable")),
+    ] {
+        let dir = private_dir();
+        let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+        let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+        let registration = tokio::spawn(hold_registration(register));
+        let mock = tokio::spawn(async move {
+            let count = recipients.len();
+            let list = exchange(&mut BufReader::new(agent.accept().await.unwrap().0), json!({
+                "status":"ok","recipients":recipients,"total":count,"truncated":truncated,
+                "nodes":[{"node":"fixture","status":"ok"},{"node":"second","status":second_status}]
+            })).await;
+            assert_eq!(list["action"], "list");
+            assert_eq!(list["name"], "expert");
+            assert_eq!(list["kind"], "service");
+            assert_eq!(list["status"], "live");
+            if failure.is_none() {
+                let strict = exchange(
+                    &mut BufReader::new(agent.accept().await.unwrap().0),
+                    json!({"status":"ok","message_id":"sent","address":"expert@fixture","outcome":"queued"}),
+                ).await;
+                assert_eq!(
+                    strict,
+                    json!({"action":"send_service","schema_version":2,
+                    "to":"expert@fixture","text":"expert payload"})
+                );
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), agent.accept())
+                        .await
+                        .is_err()
+                );
+            }
+        });
+        let inbox = register_svc(options(dir.path())).await.unwrap();
+        let result = inbox
+            .client()
+            .send_message("svc:expert", "", "expert payload")
+            .await;
+        if let Some(failure) = failure {
+            assert!(result.unwrap_err().to_string().contains(failure));
+        } else {
+            assert_eq!(
+                result.unwrap().session_id.as_deref(),
+                Some("expert@fixture")
+            );
+        }
+        mock.await.unwrap();
+        registration.abort();
+    }
 }

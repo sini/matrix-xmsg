@@ -765,17 +765,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1795599734,
-        "narHash": "sha256-9nZvneT9mKPenVzk6XoFd0gSlTYZY0P/VjSw2FjciAA=",
+        "lastModified": 1796472891,
+        "narHash": "sha256-HVhgfodZQ7IJno49xex7fIe73ezfyz/q4Mh0935vV2U=",
         "owner": "sini",
         "repo": "xmsg",
-        "rev": "50c50c456209198c4000e756a2fa9e3c14a97cf8",
+        "rev": "689044f562c2a9825bae49d5574f1332b1b20af1",
         "type": "github"
       },
       "original": {
         "owner": "sini",
         "repo": "xmsg",
-        "rev": "50c50c456209198c4000e756a2fa9e3c14a97cf8",
+        "rev": "689044f562c2a9825bae49d5574f1332b1b20af1",
         "type": "github"
       }
     },

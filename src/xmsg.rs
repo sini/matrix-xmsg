@@ -2,7 +2,8 @@ use crate::config::Config;
 use crate::error::AppError;
 pub use ::xmsg::client::ReplyRecord;
 use ::xmsg::client::{
-    current_uid, AgentClient, ClientError, ClientOptions, Delivery, RegisteredService,
+    current_uid, validate_service_name, AgentClient, ClientError, ClientOptions, Delivery,
+    ListQuery, RegisteredService,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -545,7 +546,7 @@ impl ReplyOutcome {
 
 #[async_trait]
 pub trait XmsgClient: Send + Sync {
-    /// Sends a message to `expert_ref` via agent.sock (`{"action":"send","to","text"}`).
+    /// Sends a message via agent.sock. An explicit `svc:` destination requests strict service delivery.
     /// Replies are pushed into the bot's service inbox (A10).
     /// Returns the assigned ULID message_id and the resolved receiving address (`id@node`).
     async fn send_message(
@@ -613,13 +614,71 @@ impl UnixXmsgClient {
             .ok_or_else(|| ClientError::Disconnected.into())
     }
 
+    async fn strict_destination(agent: &AgentClient, target: &str) -> Result<String, AppError> {
+        let (name, node) = target
+            .split_once('@')
+            .map_or((target, None), |(name, node)| (name, Some(node)));
+        validate_service_name(name).map_err(AppError::Xmsg)?;
+        if let Some(node) = node {
+            if node.is_empty() || node.contains('@') || node.chars().any(char::is_whitespace) {
+                return Err(AppError::Xmsg("Invalid strict service node".into()));
+            }
+            return Ok(target.to_owned());
+        }
+
+        let result = agent
+            .list(ListQuery {
+                name: Some(name.to_owned()),
+                kind: Some("service".into()),
+                status: Some("live".into()),
+                ..ListQuery::default()
+            })
+            .await?;
+        if result.truncated
+            || result.nodes.is_empty()
+            || result.nodes.iter().any(|node| node.status != "ok")
+        {
+            return Err(ClientError::Refused {
+                code: "unavailable".into(),
+            }
+            .into());
+        }
+        let mut candidates = result.recipients.iter().filter(|recipient| {
+            recipient.kind == "service"
+                && recipient.status == "live"
+                && recipient.address.split_once('@') == Some((name, recipient.node.as_str()))
+                && !recipient.node.is_empty()
+                && !recipient.node.contains('@')
+                && result.nodes.iter().any(|node| node.node == recipient.node)
+        });
+        let Some(candidate) = candidates.next() else {
+            return Err(ClientError::Refused {
+                code: "not_found".into(),
+            }
+            .into());
+        };
+        if candidates.next().is_some() {
+            return Err(ClientError::Refused {
+                code: "ambiguous".into(),
+            }
+            .into());
+        }
+        Ok(candidate.address.clone())
+    }
+
     async fn send(
         &self,
         to: &str,
         text: &str,
         key: Option<&str>,
     ) -> Result<SendResponse, AppError> {
-        let receipt = self.agent()?.send(to, text, key).await?;
+        let agent = self.agent()?;
+        let receipt = if let Some(target) = to.trim().strip_prefix("svc:") {
+            let qualified = Self::strict_destination(&agent, target).await?;
+            agent.send_service(&qualified, text, key).await?
+        } else {
+            agent.send(to, text, key).await?
+        };
         Ok(SendResponse {
             message_id: receipt.message_id,
             session_id: (!receipt.address.is_empty()).then_some(receipt.address),
@@ -845,7 +904,8 @@ fn delivery_origin_author_key(delivery: &SvcDelivery) -> Option<String> {
 }
 
 fn delivery_matches_ref(delivery: &SvcDelivery, expected_ref: &str) -> bool {
-    let bound_addr = sender_address(expected_ref.trim());
+    let configured = expected_ref.trim();
+    let bound_addr = sender_address(configured.strip_prefix("svc:").unwrap_or(configured));
     if bound_addr.is_empty() {
         return false;
     }

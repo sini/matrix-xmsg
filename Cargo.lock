@@ -4764,7 +4764,7 @@ dependencies = [
 [[package]]
 name = "xmsg"
 version = "0.1.0"
-source = "git+https://github.com/sini/xmsg?rev=50c50c456209198c4000e756a2fa9e3c14a97cf8#50c50c456209198c4000e756a2fa9e3c14a97cf8"
+source = "git+https://github.com/sini/xmsg?rev=689044f562c2a9825bae49d5574f1332b1b20af1#689044f562c2a9825bae49d5574f1332b1b20af1"
 dependencies = [
  "libc",
  "serde",

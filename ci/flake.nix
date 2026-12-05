@@ -10,7 +10,7 @@
     # The library and current daemon share one immutable revision. Keep the previous
     # daemon as an explicit compatibility arm, not as a second client implementation.
     xmsg = {
-      url = "github:sini/xmsg/50c50c456209198c4000e756a2fa9e3c14a97cf8";
+      url = "github:sini/xmsg/689044f562c2a9825bae49d5574f1332b1b20af1";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.crane.follows = "crane";
     };
