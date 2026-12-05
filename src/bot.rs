@@ -1763,6 +1763,34 @@ async fn handle_open_thread<I: SvcInbox + ?Sized>(
         return Ok(BotOutcome::OpenThreadRefusal);
     }
 
+    // 2b. Optional explicit post deadline (fail-closed if present & invalid or expired)
+    if let Some(deadline_val) = open_thread_val.get("deadline") {
+        let Some(deadline_secs) = deadline_val.as_i64().filter(|&d| d > 0) else {
+            let reply_json = serde_json::json!({
+                "error": "invalid 'deadline' in open_thread request"
+            })
+            .to_string();
+            match xmsg.reply_message(&delivery.message_id, &reply_json).await {
+                Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
+                Err(_) => {}
+            }
+            inbox.ack(&delivery.message_id).await?;
+            return Ok(BotOutcome::OpenThreadRefusal);
+        };
+        if now_secs >= deadline_secs {
+            let reply_json = serde_json::json!({
+                "error": "open_thread request past deadline"
+            })
+            .to_string();
+            match xmsg.reply_message(&delivery.message_id, &reply_json).await {
+                Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
+                Err(_) => {}
+            }
+            inbox.ack(&delivery.message_id).await?;
+            return Ok(BotOutcome::OpenThreadRefusal);
+        }
+    }
+
     // 3. Text extraction and capping
     let text = match open_thread_val.get("text").and_then(|t| t.as_str()) {
         Some(t) => t,

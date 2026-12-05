@@ -1005,6 +1005,70 @@ async fn oracle_9_real_unix_guard_client_integration() {
     agent_task.abort();
 }
 
+#[tokio::test]
+async fn open_thread_honours_explicit_deadline_and_fails_closed() {
+    let config = test_config();
+    let matrix = MockMatrixClient::default();
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = MockXmsgClient::default();
+    let mut inbox = MockInbox::default();
+
+    let make_req = |id: &str, deadline: serde_json::Value| SvcDelivery {
+        in_reply_to: None,
+        message_id: id.to_string(),
+        from_name: "owner".to_string(),
+        text: json!({
+            "open_thread": {
+                "room": "!support:example.org",
+                "text": "Alert",
+                "deadline": deadline
+            }
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(json!({
+            "service": "owner",
+            "node": "sini.test",
+            "label": "owner"
+        })),
+    };
+
+    for (id, deadline) in [
+        ("01DL_EXPIRED", json!(999)),
+        ("01DL_EXACT", json!(1000)),
+        ("01DL_BAD_STR", json!("1060")),
+        ("01DL_BAD_ZERO", json!(0)),
+    ] {
+        let outcome = handle_inbox_delivery_with_xmsg(
+            &make_req(id, deadline),
+            &config,
+            &matrix,
+            &store,
+            &xmsg,
+            &mut inbox,
+            1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, BotOutcome::OpenThreadRefusal, "{id}");
+    }
+    assert_eq!(matrix.sent_notices.lock().unwrap().len(), 0);
+
+    let ok_outcome = handle_inbox_delivery_with_xmsg(
+        &make_req("01DL_VALID", json!(1060)),
+        &config,
+        &matrix,
+        &store,
+        &xmsg,
+        &mut inbox,
+        1000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_outcome, BotOutcome::OpenThreadSuccess);
+    assert_eq!(matrix.sent_notices.lock().unwrap().len(), 1);
+}
+
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;
