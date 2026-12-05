@@ -27,6 +27,8 @@ later response returns to the originating Matrix thread. An accepted reply witho
 that ID creates no association. `ReplyRecord.message_id` identifies the original
 request and is never substituted for a new reply ID. Removing that substitution
 is a deliberate correction to the previous fallback behavior.
+Matrix also classifies legacy parked-session replies with a `sender_gone` outcome
+as stored, preserving the delivery ID and the original outcome in the receipt.
 
 Another deliberate parity exception is disconnected sending: after registration
 is refused, Matrix does not open agent.sock. The Home Manager negative check

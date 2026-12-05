@@ -518,12 +518,18 @@ pub enum ReplyOutcome {
 
 impl ReplyOutcome {
     fn from_record(record: ReplyRecord) -> Self {
+        if matches!(
+            record.push_outcome.as_deref(),
+            Some("stored" | "sender_gone")
+        ) {
+            return Self::Stored { record };
+        }
         match record
             .pushed_message_id
             .as_deref()
             .filter(|id| !id.is_empty())
         {
-            Some(id) if record.push_outcome.as_deref() != Some("stored") => Self::Pushed {
+            Some(id) => Self::Pushed {
                 response: SendResponse {
                     message_id: id.into(),
                     session_id: None,

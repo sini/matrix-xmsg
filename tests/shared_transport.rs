@@ -150,7 +150,11 @@ async fn accepted_transport_and_cursor_trace_matches_legacy_golden() {
 // Substituting the original request ID must never create a pushed reply identity.
 #[tokio::test]
 async fn stored_reply_preserves_its_record_without_inventing_a_pushed_id() {
-    for pushed in [None, Some("stored-wire-id")] {
+    for (outcome, pushed) in [
+        ("stored", None),
+        ("stored", Some("stored-wire-id")),
+        ("sender_gone", Some("parked-wire-id")),
+    ] {
         let dir = private_dir();
         let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
         let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
@@ -165,7 +169,7 @@ async fn stored_reply_preserves_its_record_without_inventing_a_pushed_id() {
         });
         let agent_task = tokio::spawn(async move {
             let mut response = json!({"status":"ok","reply":{"seq":7,"messageId":"original-request","createdAt":1,
-                "replierSessionId":"matrix-xmsg","text":"answer","pushOutcome":"stored"}});
+                "replierSessionId":"matrix-xmsg","text":"answer","pushOutcome":outcome}});
             if let Some(id) = pushed {
                 response["reply"]["pushedMessageId"] = id.into();
             }
@@ -186,9 +190,11 @@ async fn stored_reply_preserves_its_record_without_inventing_a_pushed_id() {
                 assert_eq!(record.message_id, "original-request");
                 assert_eq!(record.seq, 7);
                 assert_eq!(record.pushed_message_id.as_deref(), pushed);
-                assert_eq!(record.push_outcome.as_deref(), Some("stored"));
+                assert_eq!(record.push_outcome.as_deref(), Some(outcome));
             }
-            ReplyOutcome::Pushed { .. } => panic!("stored receipt must retain its outcome"),
+            ReplyOutcome::Pushed { .. } => {
+                panic!("{outcome} receipt must be classified as stored")
+            }
         }
         assert_eq!(agent_task.await.unwrap()["message_id"], "original-request");
         service_task.abort();
