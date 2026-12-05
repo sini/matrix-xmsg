@@ -154,6 +154,8 @@ async fn stored_reply_preserves_its_record_without_inventing_a_pushed_id() {
         ("stored", None),
         ("stored", Some("stored-wire-id")),
         ("sender_gone", Some("parked-wire-id")),
+        ("queued_for_parked", Some("parked-wire-id")),
+        ("queued_for_parked", None),
     ] {
         let dir = private_dir();
         let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();

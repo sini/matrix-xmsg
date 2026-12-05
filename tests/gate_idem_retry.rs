@@ -303,7 +303,7 @@ async fn a_late_relay_reply_is_retried_under_its_key() {
     assert_eq!(posted, 1);
 }
 
-struct StoredRelay;
+struct StoredRelay(&'static str);
 
 #[async_trait]
 impl XmsgClient for StoredRelay {
@@ -328,7 +328,7 @@ impl XmsgClient for StoredRelay {
                 replier: None,
                 text: text.into(),
                 attachments: Vec::new(),
-                push_outcome: Some("stored".into()),
+                push_outcome: Some(self.0.into()),
                 push_error: None,
                 pushed_message_id: Some("01STOREDRELAY".into()),
             },
@@ -339,6 +339,15 @@ impl XmsgClient for StoredRelay {
 // Mutants: use the request ID as the new reply ID, or omit the Stored association.
 #[tokio::test]
 async fn a_reply_to_a_stored_relay_routes_to_its_matrix_thread() {
+    check_stored_relay("stored").await;
+}
+
+#[tokio::test]
+async fn queued_for_parked_relay_routes_without_acknowledging_delivery() {
+    check_stored_relay("queued_for_parked").await;
+}
+
+async fn check_stored_relay(push_outcome: &'static str) {
     use matrix_xmsg::store::ForwardedMessageRecord;
     let store = Store::new_in_memory().unwrap();
     store
@@ -369,7 +378,7 @@ async fn a_reply_to_a_stored_relay_routes_to_its_matrix_thread() {
         &[],
         &config,
         &matrix,
-        &StoredRelay,
+        &StoredRelay(push_outcome),
         &MockGuardClient::new(),
         &store,
         None,
@@ -426,6 +435,16 @@ async fn a_reply_to_a_stored_relay_routes_to_its_matrix_thread() {
             .count(),
         1
     );
+    if push_outcome == "queued_for_parked" {
+        assert!(
+            matrix.sent_reactions.lock().unwrap().is_empty(),
+            "queued relay received an eyes reaction"
+        );
+        assert!(
+            matrix.sent_dms.lock().unwrap().is_empty(),
+            "queued relay was reported as failed"
+        );
+    }
 }
 
 /// An `agent.sock` that answers each frame with `answer` and records the frame.
@@ -820,8 +839,15 @@ async fn expert_absent_past_window_posts_one_notice_and_permanent_refusal_does_n
     let attempts_at_giveup = xmsg.attempts_for("claude");
     {
         let notices = matrix.sent_notices.lock().unwrap();
-        assert_eq!(notices.len(), 1, "exactly one notice must be posted at give-up");
-        assert_eq!(notices[0].thread_root_id.as_deref(), Some("$root_xm4_giveup"));
+        assert_eq!(
+            notices.len(),
+            1,
+            "exactly one notice must be posted at give-up"
+        );
+        assert_eq!(
+            notices[0].thread_root_id.as_deref(),
+            Some("$root_xm4_giveup")
+        );
         assert_eq!(notices[0].body, FORWARD_FAILURE_NOTICE);
         assert_eq!(
             notices[0].mention_user.as_deref(),
@@ -1007,7 +1033,10 @@ async fn crash_between_send_and_record_event_relayed_delivers_once_on_restart() 
         ) -> Result<SendResponse, AppError> {
             let existing = self.keys.lock().unwrap().get(key).cloned();
             let id = if let Some((existing_id, existing_body)) = existing {
-                assert_eq!(existing_body, text, "deterministic key must carry identical body");
+                assert_eq!(
+                    existing_body, text,
+                    "deterministic key must carry identical body"
+                );
                 existing_id
             } else {
                 let fresh = format!("01CRASH{:06}", self.delivered.lock().unwrap().len() + 1);

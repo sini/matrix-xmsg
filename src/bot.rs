@@ -1052,6 +1052,11 @@ pub async fn handle_incoming_event_with_guard(
         })
         .await;
 
+        let queued_for_parked = matches!(
+            &send_res,
+            Ok(ReplyOutcome::Pushed { record, .. } | ReplyOutcome::Stored { record })
+                if record.push_outcome.as_deref() == Some("queued_for_parked")
+        );
         let (relayed_message_id, session_id) = match send_res {
             Ok(ReplyOutcome::Pushed { response, .. }) => {
                 (Some(response.message_id), response.session_id)
@@ -1116,7 +1121,7 @@ pub async fn handle_incoming_event_with_guard(
         }
         drop(gate);
 
-        if is_addressed {
+        if is_addressed && !queued_for_parked {
             let forwards = relayed_message_id
                 .as_deref()
                 .into_iter()

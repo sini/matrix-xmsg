@@ -331,8 +331,9 @@ pub async fn register_svc(options: ClientOptions) -> Result<SvcSocketInbox, AppE
     register_with_client(options, Arc::new(UnixXmsgClient::disconnected())).await
 }
 
-pub type SocketResolver =
-    Arc<dyn Fn() -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, AppError> + Send + Sync>;
+pub type SocketResolver = Arc<
+    dyn Fn() -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, AppError> + Send + Sync,
+>;
 
 /// An auto-reconnecting service inbox that wraps `register_svc`.
 /// When connection is lost or registration fails, reconnects with exponential backoff
@@ -520,7 +521,7 @@ impl ReplyOutcome {
     fn from_record(record: ReplyRecord) -> Self {
         if matches!(
             record.push_outcome.as_deref(),
-            Some("stored" | "sender_gone")
+            Some("stored" | "sender_gone" | "queued_for_parked")
         ) {
             return Self::Stored { record };
         }

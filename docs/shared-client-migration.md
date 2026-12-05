@@ -29,6 +29,9 @@ request and is never substituted for a new reply ID. Removing that substitution
 is a deliberate correction to the previous fallback behavior.
 Matrix also classifies legacy parked-session replies with a `sender_gone` outcome
 as stored, preserving the delivery ID and the original outcome in the receipt.
+It also accepts `queued_for_parked` as stored. Matrix records the eventual
+delivery ID for thread routing and sends no eyes reaction for the queued
+relay, including when a later reply arrives.
 
 Another deliberate parity exception is disconnected sending: after registration
 is refused, Matrix does not open agent.sock. The Home Manager negative check
