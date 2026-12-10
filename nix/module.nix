@@ -4,6 +4,7 @@
 }:
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -35,7 +36,16 @@ let
 
   # The own daemon's sockets, pinned in the directory the bot reads (its default xmsgSocket),
   # so neither side resolves xmsg's managed runtime namespace and the two cannot disagree.
-  ownSocketDir = "/run/matrix-xmsg-xmsg/xmsg";
+  ownRuntimeDir = "/run/matrix-xmsg-xmsg";
+  ownSocketDir = "${ownRuntimeDir}/xmsg";
+  ownGroup = if cfg.group != null then cfg.group else "matrix-xmsg";
+
+  # The daemon runs as `services.xmsg.instances.matrix` from xmsg's NixOS module, which the
+  # host imports (`xmsg.nixosModules.xmsg`); this flake does not pin xmsg itself.
+  instanceName = "matrix";
+  ownUnit = "xmsg-${instanceName}";
+  hasXmsgModule = options ? services.xmsg.instances;
+  instanceOptions = options.services.xmsg.instances.type.getSubOptions [ ];
   ownSockets = {
     XMSG_HTTP_SOCK = "${ownSocketDir}/http.sock";
     XMSG_AGENT_SOCK = "${ownSocketDir}/agent.sock";
@@ -63,16 +73,7 @@ let
   }
   // xmsgCfg.svcExe;
 
-  xmsgArgs = [
-    "serve"
-  ]
-  ++ lib.concatLists (
-    lib.mapAttrsToList (name: path: [
-      "--svc-exe"
-      "${name}=${path}"
-    ]) effectiveSvcExe
-  )
-  ++ lib.optionals xmsgCfg.federation.enable (
+  fedArgs = lib.optionals xmsgCfg.federation.enable (
     lib.optionals (xmsgCfg.federation.port != null) [
       "--fed-listen"
       "${xmsgCfg.federation.listenAddress}:${toString xmsgCfg.federation.port}"
@@ -130,7 +131,7 @@ in
 
       xmsg = lib.mkOption {
         default = { };
-        description = "Dedicated system-user `xmsg` node (`matrix-xmsg-xmsg.service`) owned by `services.matrix-xmsg.user`.";
+        description = "Dedicated system-user `xmsg` node owned by `services.matrix-xmsg.user`, run as `services.xmsg.instances.matrix` (`xmsg-matrix.service`) from xmsg's NixOS module, which the host must import.";
         type = lib.types.submodule {
           options = {
             enable = lib.mkEnableOption "dedicated xmsg node for matrix-xmsg";
@@ -138,7 +139,7 @@ in
             package = lib.mkOption {
               type = lib.types.nullOr lib.types.package;
               default = null;
-              description = "The xmsg package to run for `matrix-xmsg-xmsg.service` (required when `services.matrix-xmsg.xmsg.enable` is true).";
+              description = "The xmsg package to run for `xmsg-matrix.service` (required when `services.matrix-xmsg.xmsg.enable` is true).";
             };
 
             svcExe = lib.mkOption {
@@ -149,12 +150,12 @@ in
               };
               description = ''
                 Additional service name to executable path mappings passed as `--svc-exe <name>=<path>`
-                to `matrix-xmsg-xmsg.service` (`matrix-xmsg` is registered automatically).
+                to `xmsg-matrix.service` (`matrix-xmsg` is registered automatically).
               '';
             };
 
             federation = {
-              enable = lib.mkEnableOption "xmsg federation on matrix-xmsg-xmsg.service";
+              enable = lib.mkEnableOption "xmsg federation on xmsg-matrix.service";
 
               listenAddress = lib.mkOption {
                 type = lib.types.str;
@@ -197,282 +198,247 @@ in
       };
     };
 
-  config = lib.mkIf cfg.enable {
-    assertions = (shared.mkCommonAssertions { inherit lib cfg; }) ++ [
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
       {
-        assertion = cfg.xmsgSocket != null -> !cfg.dynamicUser;
-        message = "services.matrix-xmsg: when xmsgSocket is configured, dynamicUser must be false because the socket's UID check requires running as the socket's owner. Configure services.matrix-xmsg.user to the socket's owning user.";
-      }
-      {
-        assertion = xmsgCfg.enable -> xmsgCfg.package != null;
-        message = "services.matrix-xmsg.xmsg.enable requires services.matrix-xmsg.xmsg.package to be set.";
-      }
-      {
-        assertion = xmsgCfg.enable -> toString cfg.xmsgSocket == ownSocketDir;
-        message = "services.matrix-xmsg.xmsg.enable pins the own daemon's sockets in ${ownSocketDir}; services.matrix-xmsg.xmsgSocket must be left at that default.";
-      }
-      {
-        assertion = xmsgCfg.enable -> !cfg.dynamicUser;
-        message = "services.matrix-xmsg.xmsg.enable requires services.matrix-xmsg.dynamicUser = false.";
-      }
-      {
-        assertion =
-          (xmsgCfg.enable && xmsgCfg.federation.enable)
-          -> (xmsgCfg.federation.cert != null && xmsgCfg.federation.key != null);
-        message = "services.matrix-xmsg.xmsg.federation.enable requires both cert and key to be set.";
-      }
-      {
-        assertion =
-          (xmsgCfg.enable && xmsgCfg.federation.enable && xmsgCfg.federation.key != null)
-          -> (
-            !(builtins.isPath xmsgCfg.federation.key)
-            && !builtins.hasContext (toString xmsgCfg.federation.key)
-            && !lib.hasPrefix builtins.storeDir (toString xmsgCfg.federation.key)
-          );
-        message = "services.matrix-xmsg.xmsg.federation.key must be a runtime secret path, never a /nix/store path.";
-      }
-    ];
-
-    users.users = lib.mkIf (!cfg.dynamicUser && cfg.user == "matrix-xmsg") {
-      matrix-xmsg = {
-        isSystemUser = true;
-        group = if cfg.group != null then cfg.group else "matrix-xmsg";
-        description = "matrix-xmsg service daemon user";
-        home = cfg.stateDir;
-      };
-    };
-
-    users.groups =
-      lib.mkIf
-        (!cfg.dynamicUser && cfg.user == "matrix-xmsg" && (cfg.group == null || cfg.group == "matrix-xmsg"))
-        {
-          matrix-xmsg = { };
-        };
-
-    systemd.services = {
-      matrix-xmsg = {
-        description = "matrix-xmsg Matrix bot backed by xmsg agent";
-        after = [
-          "network.target"
-        ]
-        ++ lib.optional xmsgCfg.enable "matrix-xmsg-xmsg.service"
-        ++ lib.optional (cfg.recoveryKeyFile != null) "matrix-xmsg-e2ee-setup.service";
-        wants =
-          lib.optional xmsgCfg.enable "matrix-xmsg-xmsg.service"
-          ++ lib.optional (cfg.recoveryKeyFile != null) "matrix-xmsg-e2ee-setup.service";
-        wantedBy = [ "multi-user.target" ];
-
-        serviceConfig = {
-          ExecStart = "${lib.getExe cfg.package} --config ${configToml}";
-          Restart = "on-failure";
-          RestartSec = "5s";
-
-          # User and Directory isolation
-          DynamicUser = cfg.dynamicUser;
-          User = lib.mkIf (!cfg.dynamicUser) cfg.user;
-          Group = lib.mkIf (!cfg.dynamicUser && (cfg.user == "matrix-xmsg" || cfg.group != null)) (
-            if cfg.group != null then cfg.group else "matrix-xmsg"
-          );
-          StateDirectory = "matrix-xmsg";
-          RuntimeDirectory = "matrix-xmsg";
-          WorkingDirectory = cfg.stateDir;
-
-          # Secure Token and Store Passphrase Loading via Systemd Credentials (never recovery-key; §4.3)
-          LoadCredential = [
-            "access-token:${toString cfg.accessTokenFile}"
-          ]
-          ++ lib.optional (
-            cfg.storePassphraseFile != null
-          ) "store-passphrase:${toString cfg.storePassphraseFile}";
-
-          # Graceful shutdown margin (drain 5s + notice 5s + margin)
-          TimeoutStopSec = 60;
-
-          # Systemd Hardening
-          CapabilityBoundingSet = "";
-          DevicePolicy = "closed";
-          LockPersonality = true;
-          MemoryDenyWriteExecute = true;
-          NoNewPrivileges = true;
-          PrivateDevices = true;
-          PrivateTmp = true;
-          # PrivateUsers must be false when xmsgSocket is configured so the xmsg daemon
-          # can read /proc/<pid>/exe for svc attestation (otherwise refused with Permission denied).
-          PrivateUsers = if cfg.xmsgSocket != null then false else true;
-          ProtectClock = true;
-          ProtectControlGroups = true;
-          # ProtectHome=yes hides /run/user, preventing connection to user-owned xmsg sockets.
-          # When xmsgSocket is set, ProtectHome is relaxed to tmpfs and BindPaths exposes the socket dir.
-          ProtectHome = if cfg.xmsgSocket != null then "tmpfs" else true;
-          ProtectHostname = true;
-          ProtectKernelLogs = true;
-          ProtectKernelModules = true;
-          ProtectKernelTunables = true;
-          ProtectProc = "invisible";
-          ProtectSystem = "strict";
-          RemoveIPC = true;
-          RestrictAddressFamilies = [
-            "AF_INET"
-            "AF_INET6"
-            "AF_UNIX"
-          ];
-          RestrictNamespaces = true;
-          RestrictRealtime = true;
-          RestrictSUIDSGID = true;
-          SystemCallArchitectures = "native";
-          SystemCallFilter = [
-            "@system-service"
-            "~@privileged"
-          ];
-          UMask = "0077";
-        }
-        // lib.optionalAttrs (cfg.xmsgSocket != null) {
-          BindPaths = [ (toString cfg.xmsgSocket) ];
-        };
-      };
-    }
-    // lib.optionalAttrs (cfg.recoveryKeyFile != null) {
-      matrix-xmsg-e2ee-setup = {
-        description = "matrix-xmsg E2EE bootstrap and recovery setup oneshot";
-        after = [ "network.target" ];
-        before = [ "matrix-xmsg.service" ];
-        wantedBy = [ "matrix-xmsg.service" ];
-        unitConfig = lib.optionalAttrs (!cfg.resetCryptoStore) {
-          ConditionPathExists = "!${cryptoStorePath}";
-        };
-
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart =
-            "${lib.getExe cfg.package} --config ${setupConfigToml} --e2ee-setup --recovery-key-file /run/credentials/matrix-xmsg-e2ee-setup.service/recovery-key"
-            + lib.optionalString cfg.resetCryptoStore " --reset-crypto-store";
-
-          DynamicUser = cfg.dynamicUser;
-          User = lib.mkIf (!cfg.dynamicUser) cfg.user;
-          Group = lib.mkIf (!cfg.dynamicUser && (cfg.user == "matrix-xmsg" || cfg.group != null)) (
-            if cfg.group != null then cfg.group else "matrix-xmsg"
-          );
-          StateDirectory = "matrix-xmsg";
-          RuntimeDirectory = "matrix-xmsg-e2ee-setup";
-          WorkingDirectory = cfg.stateDir;
-
-          # Only the oneshot setup unit mounts the recovery key (§4.3, gate P3).
-          LoadCredential = [
-            "access-token:${toString cfg.accessTokenFile}"
-          ]
-          ++ lib.optional (
-            cfg.storePassphraseFile != null
-          ) "store-passphrase:${toString cfg.storePassphraseFile}"
-          ++ [ "recovery-key:${toString cfg.recoveryKeyFile}" ];
-
-          CapabilityBoundingSet = "";
-          DevicePolicy = "closed";
-          LockPersonality = true;
-          MemoryDenyWriteExecute = true;
-          NoNewPrivileges = true;
-          PrivateDevices = true;
-          PrivateTmp = true;
-          PrivateUsers = true;
-          ProtectClock = true;
-          ProtectControlGroups = true;
-          ProtectHome = true;
-          ProtectHostname = true;
-          ProtectKernelLogs = true;
-          ProtectKernelModules = true;
-          ProtectKernelTunables = true;
-          ProtectProc = "invisible";
-          ProtectSystem = "strict";
-          RemoveIPC = true;
-          RestrictAddressFamilies = [
-            "AF_INET"
-            "AF_INET6"
-            "AF_UNIX"
-          ];
-          RestrictNamespaces = true;
-          RestrictRealtime = true;
-          RestrictSUIDSGID = true;
-          SystemCallArchitectures = "native";
-          SystemCallFilter = [
-            "@system-service"
-            "~@privileged"
-          ];
-          UMask = "0077";
-        };
-      };
-    }
-    // lib.optionalAttrs xmsgCfg.enable {
-      matrix-xmsg-xmsg = {
-        description = "xmsg daemon for matrix-xmsg";
-        after = [ "network.target" ];
-        before = [ "matrix-xmsg.service" ];
-        wantedBy = [
-          "matrix-xmsg.service"
-          "multi-user.target"
+        assertions = (shared.mkCommonAssertions { inherit lib cfg; }) ++ [
+          {
+            assertion = cfg.xmsgSocket != null -> !cfg.dynamicUser;
+            message = "services.matrix-xmsg: when xmsgSocket is configured, dynamicUser must be false because the socket's UID check requires running as the socket's owner. Configure services.matrix-xmsg.user to the socket's owning user.";
+          }
+          {
+            assertion = xmsgCfg.enable -> hasXmsgModule;
+            message = "services.matrix-xmsg.xmsg.enable runs the daemon as services.xmsg.instances.${instanceName}; import xmsg's NixOS module (xmsg.nixosModules.xmsg) on this host.";
+          }
+          {
+            assertion = xmsgCfg.enable -> xmsgCfg.package != null;
+            message = "services.matrix-xmsg.xmsg.enable requires services.matrix-xmsg.xmsg.package to be set.";
+          }
+          {
+            assertion = xmsgCfg.enable -> toString cfg.xmsgSocket == ownSocketDir;
+            message = "services.matrix-xmsg.xmsg.enable pins the own daemon's sockets in ${ownSocketDir}; services.matrix-xmsg.xmsgSocket must be left at that default.";
+          }
+          {
+            assertion = xmsgCfg.enable -> !cfg.dynamicUser;
+            message = "services.matrix-xmsg.xmsg.enable requires services.matrix-xmsg.dynamicUser = false.";
+          }
+          {
+            assertion =
+              (xmsgCfg.enable && xmsgCfg.federation.enable)
+              -> (xmsgCfg.federation.cert != null && xmsgCfg.federation.key != null);
+            message = "services.matrix-xmsg.xmsg.federation.enable requires both cert and key to be set.";
+          }
+          {
+            assertion =
+              (xmsgCfg.enable && xmsgCfg.federation.enable && xmsgCfg.federation.key != null)
+              -> (
+                !(builtins.isPath xmsgCfg.federation.key)
+                && !builtins.hasContext (toString xmsgCfg.federation.key)
+                && !lib.hasPrefix builtins.storeDir (toString xmsgCfg.federation.key)
+              );
+            message = "services.matrix-xmsg.xmsg.federation.key must be a runtime secret path, never a /nix/store path.";
+          }
         ];
-        restartTriggers = lib.optional xmsgCfg.federation.enable peersFile;
 
-        environment = {
-          HOME = toString cfg.stateDir;
-          XDG_RUNTIME_DIR = "/run/matrix-xmsg-xmsg";
-          XMSG_DB_PATH = "/var/lib/matrix-xmsg-xmsg/xmsg.db";
-        }
-        // ownSockets;
-
-        serviceConfig = {
-          Type = "simple";
-          User = cfg.user;
-          Group = if cfg.group != null then cfg.group else "matrix-xmsg";
-          RuntimeDirectory = [
-            "matrix-xmsg-xmsg"
-            "matrix-xmsg-xmsg/xmsg"
-          ];
-          RuntimeDirectoryMode = "0700";
-          RuntimeDirectoryPreserve = "yes";
-          StateDirectory = "matrix-xmsg-xmsg";
-          StateDirectoryMode = "0700";
-          ExecStartPre = "${reapDeadSockets} ${lib.escapeShellArgs (lib.attrValues ownSockets)}";
-          ExecStart = "${lib.getExe xmsgCfg.package} ${lib.escapeShellArgs xmsgArgs}";
-          Restart = "on-failure";
-          RestartSec = "2s";
-
-          # Hardening (mirroring matrix-xmsg.service, minus PrivateUsers and
-          # ProtectProc="invisible" because xmsg serve inspects peer PIDs across
-          # the node and shares user namespace with its local clients).
-          AmbientCapabilities = "";
-          CapabilityBoundingSet = "";
-          DevicePolicy = "closed";
-          LockPersonality = true;
-          MemoryDenyWriteExecute = true;
-          NoNewPrivileges = true;
-          PrivateDevices = true;
-          PrivateTmp = true;
-          PrivateUsers = false;
-          ProtectClock = true;
-          ProtectControlGroups = true;
-          ProtectHome = true;
-          ProtectHostname = true;
-          ProtectKernelLogs = true;
-          ProtectKernelModules = true;
-          ProtectKernelTunables = true;
-          ProtectSystem = "strict";
-          RemoveIPC = true;
-          RestrictAddressFamilies = [
-            "AF_INET"
-            "AF_INET6"
-            "AF_UNIX"
-          ];
-          RestrictNamespaces = true;
-          RestrictRealtime = true;
-          RestrictSUIDSGID = true;
-          SystemCallArchitectures = "native";
-          SystemCallFilter = [
-            "@system-service"
-            "~@privileged"
-            "~@resources"
-          ];
-          UMask = "0027";
+        users.users = lib.mkIf (!cfg.dynamicUser && cfg.user == "matrix-xmsg") {
+          matrix-xmsg = {
+            isSystemUser = true;
+            group = ownGroup;
+            description = "matrix-xmsg service daemon user";
+            home = cfg.stateDir;
+          };
         };
-      };
-    };
-  };
+
+        users.groups =
+          lib.mkIf
+            (!cfg.dynamicUser && cfg.user == "matrix-xmsg" && (cfg.group == null || cfg.group == "matrix-xmsg"))
+            {
+              matrix-xmsg = { };
+            };
+
+        systemd.services = {
+          matrix-xmsg = {
+            description = "matrix-xmsg Matrix bot backed by xmsg agent";
+            after = [
+              "network.target"
+            ]
+            ++ lib.optional xmsgCfg.enable "${ownUnit}.service"
+            ++ lib.optional (cfg.recoveryKeyFile != null) "matrix-xmsg-e2ee-setup.service";
+            wants =
+              lib.optional xmsgCfg.enable "${ownUnit}.service"
+              ++ lib.optional (cfg.recoveryKeyFile != null) "matrix-xmsg-e2ee-setup.service";
+            wantedBy = [ "multi-user.target" ];
+
+            serviceConfig = {
+              ExecStart = "${lib.getExe cfg.package} --config ${configToml}";
+              Restart = "on-failure";
+              RestartSec = "5s";
+
+              # User and Directory isolation
+              DynamicUser = cfg.dynamicUser;
+              User = lib.mkIf (!cfg.dynamicUser) cfg.user;
+              Group = lib.mkIf (!cfg.dynamicUser && (cfg.user == "matrix-xmsg" || cfg.group != null)) ownGroup;
+              StateDirectory = "matrix-xmsg";
+              RuntimeDirectory = "matrix-xmsg";
+              WorkingDirectory = cfg.stateDir;
+
+              # Secure Token and Store Passphrase Loading via Systemd Credentials (never recovery-key; §4.3)
+              LoadCredential = [
+                "access-token:${toString cfg.accessTokenFile}"
+              ]
+              ++ lib.optional (
+                cfg.storePassphraseFile != null
+              ) "store-passphrase:${toString cfg.storePassphraseFile}";
+
+              # Graceful shutdown margin (drain 5s + notice 5s + margin)
+              TimeoutStopSec = 60;
+
+              # Systemd Hardening
+              CapabilityBoundingSet = "";
+              DevicePolicy = "closed";
+              LockPersonality = true;
+              MemoryDenyWriteExecute = true;
+              NoNewPrivileges = true;
+              PrivateDevices = true;
+              PrivateTmp = true;
+              # PrivateUsers must be false when xmsgSocket is configured so the xmsg daemon
+              # can read /proc/<pid>/exe for svc attestation (otherwise refused with Permission denied).
+              PrivateUsers = if cfg.xmsgSocket != null then false else true;
+              ProtectClock = true;
+              ProtectControlGroups = true;
+              # ProtectHome=yes hides /run/user, preventing connection to user-owned xmsg sockets.
+              # When xmsgSocket is set, ProtectHome is relaxed to tmpfs and BindPaths exposes the socket dir.
+              ProtectHome = if cfg.xmsgSocket != null then "tmpfs" else true;
+              ProtectHostname = true;
+              ProtectKernelLogs = true;
+              ProtectKernelModules = true;
+              ProtectKernelTunables = true;
+              ProtectProc = "invisible";
+              ProtectSystem = "strict";
+              RemoveIPC = true;
+              RestrictAddressFamilies = [
+                "AF_INET"
+                "AF_INET6"
+                "AF_UNIX"
+              ];
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              SystemCallArchitectures = "native";
+              SystemCallFilter = [
+                "@system-service"
+                "~@privileged"
+              ];
+              UMask = "0077";
+            }
+            // lib.optionalAttrs (cfg.xmsgSocket != null) {
+              BindPaths = [ (toString cfg.xmsgSocket) ];
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.recoveryKeyFile != null) {
+          matrix-xmsg-e2ee-setup = {
+            description = "matrix-xmsg E2EE bootstrap and recovery setup oneshot";
+            after = [ "network.target" ];
+            before = [ "matrix-xmsg.service" ];
+            wantedBy = [ "matrix-xmsg.service" ];
+            unitConfig = lib.optionalAttrs (!cfg.resetCryptoStore) {
+              ConditionPathExists = "!${cryptoStorePath}";
+            };
+
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart =
+                "${lib.getExe cfg.package} --config ${setupConfigToml} --e2ee-setup --recovery-key-file /run/credentials/matrix-xmsg-e2ee-setup.service/recovery-key"
+                + lib.optionalString cfg.resetCryptoStore " --reset-crypto-store";
+
+              DynamicUser = cfg.dynamicUser;
+              User = lib.mkIf (!cfg.dynamicUser) cfg.user;
+              Group = lib.mkIf (!cfg.dynamicUser && (cfg.user == "matrix-xmsg" || cfg.group != null)) ownGroup;
+              StateDirectory = "matrix-xmsg";
+              RuntimeDirectory = "matrix-xmsg-e2ee-setup";
+              WorkingDirectory = cfg.stateDir;
+
+              # Only the oneshot setup unit mounts the recovery key (§4.3, gate P3).
+              LoadCredential = [
+                "access-token:${toString cfg.accessTokenFile}"
+              ]
+              ++ lib.optional (
+                cfg.storePassphraseFile != null
+              ) "store-passphrase:${toString cfg.storePassphraseFile}"
+              ++ [ "recovery-key:${toString cfg.recoveryKeyFile}" ];
+
+              CapabilityBoundingSet = "";
+              DevicePolicy = "closed";
+              LockPersonality = true;
+              MemoryDenyWriteExecute = true;
+              NoNewPrivileges = true;
+              PrivateDevices = true;
+              PrivateTmp = true;
+              PrivateUsers = true;
+              ProtectClock = true;
+              ProtectControlGroups = true;
+              ProtectHome = true;
+              ProtectHostname = true;
+              ProtectKernelLogs = true;
+              ProtectKernelModules = true;
+              ProtectKernelTunables = true;
+              ProtectProc = "invisible";
+              ProtectSystem = "strict";
+              RemoveIPC = true;
+              RestrictAddressFamilies = [
+                "AF_INET"
+                "AF_INET6"
+                "AF_UNIX"
+              ];
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              SystemCallArchitectures = "native";
+              SystemCallFilter = [
+                "@system-service"
+                "~@privileged"
+              ];
+              UMask = "0077";
+            };
+          };
+        };
+      }
+      (lib.optionalAttrs hasXmsgModule {
+        # The own daemon is an instance of xmsg's NixOS module, with the old unit's paths kept.
+        services.xmsg.instances.${instanceName} = lib.mkIf xmsgCfg.enable (
+          {
+            inherit (xmsgCfg) package;
+            inherit (cfg) user;
+            group = ownGroup;
+            home = toString cfg.stateDir;
+            runtimeDir = ownRuntimeDir;
+            stateDir = "/var/lib/matrix-xmsg-xmsg";
+            sockets = {
+              http = ownSockets.XMSG_HTTP_SOCK;
+              agent = ownSockets.XMSG_AGENT_SOCK;
+              register = ownSockets.XMSG_REGISTER_SOCK;
+            };
+            svcExe = effectiveSvcExe;
+            # federation.peers is freeform wire JSON and port may be null, which the
+            # instance's structured federation options cannot express; pass the flags as-is.
+            extraArgs = fedArgs;
+          }
+          # The account is this module's (matrix-xmsg) or the host's; the instance never declares it.
+          // lib.optionalAttrs (instanceOptions ? createUser) { createUser = false; }
+        );
+
+        systemd.services.${ownUnit} = lib.mkIf xmsgCfg.enable {
+          after = [ "network.target" ];
+          restartTriggers = lib.optional xmsgCfg.federation.enable peersFile;
+          serviceConfig = {
+            # Merges with the instance's RuntimeDirectory: the bot's BindPaths needs the socket dir.
+            RuntimeDirectory = [ "matrix-xmsg-xmsg/xmsg" ];
+            ExecStartPre = "${reapDeadSockets} ${lib.escapeShellArgs (lib.attrValues ownSockets)}";
+            RestartSec = "2s";
+          };
+        };
+      })
+    ]
+  );
 }

@@ -361,6 +361,7 @@ pkgs.testers.nixosTest {
     {
       imports = [
         matrix-xmsg.nixosModules.default
+        xmsg.nixosModules.xmsg
       ];
 
       environment.etc."matrix-token" = {
@@ -386,8 +387,8 @@ pkgs.testers.nixosTest {
 
       systemd.services.mock-guard = {
         description = "Mock genie-guard registered on matrix-xmsg's own xmsg node";
-        after = [ "matrix-xmsg-xmsg.service" ];
-        wants = [ "matrix-xmsg-xmsg.service" ];
+        after = [ "xmsg-matrix.service" ];
+        wants = [ "xmsg-matrix.service" ];
         before = [ "matrix-xmsg.service" ];
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -416,8 +417,8 @@ pkgs.testers.nixosTest {
 
       systemd.services.mock-expert = {
         description = "Mock expert registered on matrix-xmsg's own xmsg node";
-        after = [ "matrix-xmsg-xmsg.service" ];
-        wants = [ "matrix-xmsg-xmsg.service" ];
+        after = [ "xmsg-matrix.service" ];
+        wants = [ "xmsg-matrix.service" ];
         before = [ "matrix-xmsg.service" ];
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -446,7 +447,7 @@ pkgs.testers.nixosTest {
 
       systemd.services.rogue-guard = {
         description = "Label-squatting rogue instance for XB1 (F3)";
-        after = [ "matrix-xmsg-xmsg.service" ];
+        after = [ "xmsg-matrix.service" ];
         serviceConfig = {
           Type = "simple";
           User = "matrix-xmsg";
@@ -498,7 +499,7 @@ pkgs.testers.nixosTest {
   testScript = ''
     def wait_for_xmsg_bus_ready(prev_pid="0"):
         machine.wait_until_succeeds(
-            f"pid=$(systemctl show -p MainPID --value matrix-xmsg-xmsg.service) && "
+            f"pid=$(systemctl show -p MainPID --value xmsg-matrix.service) && "
             f"[ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] && [ \"$pid\" != \"{prev_pid}\" ] && "
             f"[ \"$(readlink /proc/$pid/ns/mnt)\" != \"$(readlink /proc/1/ns/mnt)\" ] && "
             f"case \"$(readlink /proc/$pid/exe)\" in */xmsg) true ;; *) false ;; esac && "
@@ -511,7 +512,7 @@ pkgs.testers.nixosTest {
 
     machine.wait_for_unit("mock-matrix.service")
     machine.wait_for_open_port(8008)
-    machine.wait_for_unit("matrix-xmsg-xmsg.service")
+    machine.wait_for_unit("xmsg-matrix.service")
     wait_for_xmsg_bus_ready()
     machine.wait_for_unit("mock-guard.service")
     machine.wait_for_unit("mock-expert.service")
@@ -521,11 +522,11 @@ pkgs.testers.nixosTest {
     run_user_state = machine.succeed("test ! -d /run/user || test -z \"$(ls -A /run/user)\" && echo 'empty'").strip()
     assert run_user_state == "empty", f"Expected no /run/user mounts, got: {run_user_state}"
 
-    # 2. Verify both matrix-xmsg and matrix-xmsg-xmsg run as system user `matrix-xmsg`
+    # 2. Verify both matrix-xmsg and xmsg-matrix run as system user `matrix-xmsg`
     bot_user = machine.succeed("systemctl show -p User --value matrix-xmsg.service").strip()
-    bus_user = machine.succeed("systemctl show -p User --value matrix-xmsg-xmsg.service").strip()
+    bus_user = machine.succeed("systemctl show -p User --value xmsg-matrix.service").strip()
     assert bot_user == "matrix-xmsg", f"Expected matrix-xmsg.service User=matrix-xmsg, got {bot_user}"
-    assert bus_user == "matrix-xmsg", f"Expected matrix-xmsg-xmsg.service User=matrix-xmsg, got {bus_user}"
+    assert bus_user == "matrix-xmsg", f"Expected xmsg-matrix.service User=matrix-xmsg, got {bus_user}"
 
     # 3. Verify matrix-xmsg registered on its own xmsg node as matrix-xmsg@matrix-xmsg.machine
     machine.wait_until_succeeds(
@@ -571,7 +572,7 @@ pkgs.testers.nixosTest {
     #    redelivered and posted exactly once.
     # -------------------------------------------------------------------------
     bot_pid_before = machine.succeed("systemctl show -p MainPID --value matrix-xmsg.service").strip()
-    xmsg_pid_before = machine.succeed("systemctl show -p MainPID --value matrix-xmsg-xmsg.service").strip()
+    xmsg_pid_before = machine.succeed("systemctl show -p MainPID --value xmsg-matrix.service").strip()
 
     machine.succeed("touch /tmp/m18_fail_first_post")
     inject_matrix_events([make_mention("$ev_m18_01", "@bot:test.local m18 ping", ts_ms=1700000101000)])
@@ -579,7 +580,7 @@ pkgs.testers.nixosTest {
 
     # Restart the real xmsg daemon under the running bot while the delivery is in-flight and unacked.
     # No manual unlink: the unit's ExecStartPre removes the dead pinned sockets left by the stop.
-    machine.succeed("systemctl stop matrix-xmsg-xmsg.service && systemctl start matrix-xmsg-xmsg.service")
+    machine.succeed("systemctl stop xmsg-matrix.service && systemctl start xmsg-matrix.service")
     machine.wait_until_succeeds(
         "journalctl -u matrix-xmsg.service | grep -F 'xmsg registration connection lost'",
         timeout=25,
@@ -726,17 +727,17 @@ pkgs.testers.nixosTest {
     )
 
     # -------------------------------------------------------------------------
-    # 11. XH2 — systemd-analyze security exposure check on matrix-xmsg-xmsg.service
+    # 11. XH2 — systemd-analyze security exposure check on xmsg-matrix.service
     #     Compare unhardened User=matrix-xmsg baseline (mock-guard.service) vs
-    #     tightened matrix-xmsg-xmsg.service and matrix-xmsg.service.
+    #     tightened xmsg-matrix.service and matrix-xmsg.service.
     # -------------------------------------------------------------------------
     unhardened_line = machine.succeed("systemd-analyze security --no-pager mock-guard.service | tail -n 1").strip()
-    xmsg_line = machine.succeed("systemd-analyze security --no-pager matrix-xmsg-xmsg.service | tail -n 1").strip()
+    xmsg_line = machine.succeed("systemd-analyze security --no-pager xmsg-matrix.service | tail -n 1").strip()
     bot_line = machine.succeed("systemd-analyze security --no-pager matrix-xmsg.service | tail -n 1").strip()
     print(f"[XH2 exposure] unhardened baseline (mock-guard.service): {unhardened_line}")
-    print(f"[XH2 exposure] tightened matrix-xmsg-xmsg.service: {xmsg_line}")
+    print(f"[XH2 exposure] tightened xmsg-matrix.service: {xmsg_line}")
     print(f"[XH2 exposure] matrix-xmsg.service: {bot_line}")
     xmsg_score = float(xmsg_line.split(":")[1].strip().split()[0])
-    assert xmsg_score <= 2.5, f"expected matrix-xmsg-xmsg.service exposure <= 2.5, got {xmsg_score} ({xmsg_line})"
+    assert xmsg_score <= 2.5, f"expected xmsg-matrix.service exposure <= 2.5, got {xmsg_score} ({xmsg_line})"
   '';
 }

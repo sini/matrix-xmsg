@@ -388,7 +388,26 @@ When imported alongside `xmsg.homeManagerModules.xmsg`, the module automatically
 
 ### 3.4b Own xmsg Node (`xmsg.enable`)
 
-With `xmsg.enable = true` the module runs a dedicated daemon, `matrix-xmsg-xmsg.service`, and the bot reads its sockets from `xmsgSocket`, which defaults to `/run/matrix-xmsg-xmsg/xmsg`. The module pins the daemon's three sockets in that directory, through the unit's environment:
+With `xmsg.enable = true` the module runs a dedicated daemon as an instance of xmsg's own NixOS module, `services.xmsg.instances.matrix`, so the unit is `xmsg-matrix.service`. The host must import that module next to this one; evaluation fails with a pointer to it otherwise:
+
+```nix
+{
+  imports = [
+    inputs.matrix-xmsg.nixosModules.default
+    inputs.xmsg.nixosModules.xmsg
+  ];
+  services.matrix-xmsg.xmsg = {
+    enable = true;
+    package = inputs.xmsg.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  };
+}
+```
+
+`services.matrix-xmsg.xmsg.*` stays the interface: the module fills the instance from it (user and group from `user`/`group`, `HOME` from `stateDir`, `svcExe` with `matrix-xmsg` added, federation flags from `xmsg.federation`), and the instance supplies the unit and its hardening. The daemon keeps its state in `/var/lib/matrix-xmsg-xmsg` (`xmsg.db`) and its runtime directory at `/run/matrix-xmsg-xmsg`. `xmsg.federation.peers` is written to the peers file as given (xmsg's wire format) and checked with `xmsg check-peers` at build time; it does not go through the instance's structured `federation.peers`.
+
+Before this, the module wrote the daemon's unit itself as `matrix-xmsg-xmsg.service`. The paths, user and group are unchanged, so switching a host over keeps the database and the bot's socket directory; the old unit is stopped and `xmsg-matrix.service` started in its place, and anything that named the old unit (`after`, `wants`, `systemctl` calls) must name the new one.
+
+The bot reads the daemon's sockets from `xmsgSocket`, which defaults to `/run/matrix-xmsg-xmsg/xmsg`. The module pins the daemon's three sockets in that directory, through the instance's `sockets`:
 
 | Variable             | Path                                       |
 | -------------------- | ------------------------------------------ |
@@ -398,7 +417,7 @@ With `xmsg.enable = true` the module runs a dedicated daemon, `matrix-xmsg-xmsg.
 
 Unpinned, the daemon would bind its sockets in xmsg's managed runtime namespace (`<runtime dir>/xmsg-<uid>-<id>/`), a path the bot cannot know in advance. Pinning both ends to one directory means the daemon and the bot cannot disagree, and nothing depends on the namespace. For the same reason the module refuses, at evaluation, an `xmsgSocket` other than the default while `xmsg.enable` is set.
 
-The runtime directory is kept across daemon restarts (`RuntimeDirectoryPreserve = "yes"`), so the bot's bind mount of it stays valid while the daemon restarts underneath it. A stopped daemon can therefore leave socket files behind, and xmsg refuses to replace a socket it has no record of (for example one left by an older xmsg version). The unit's `ExecStartPre` removes each pinned socket that is not accepting connections; it never touches a socket something is listening on, or a path that is not a socket.
+The runtime directory is kept across daemon restarts (`RuntimeDirectoryPreserve = "yes"`), so the bot's bind mount of it stays valid while the daemon restarts underneath it. A stopped daemon can therefore leave socket files behind, and xmsg refuses to replace a socket it has no record of (for example one left by an older xmsg version). The module adds an `ExecStartPre` to the instance's unit that removes each pinned socket that is not accepting connections; it never touches a socket something is listening on, or a path that is not a socket.
 
 ### 3.5 xmsg Attestation & Svc Harness
 
