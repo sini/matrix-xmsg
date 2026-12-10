@@ -2,10 +2,25 @@
 let
   pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
   matrixModule = inputs.matrix-xmsg.nixosModules.default;
+  xmsgModule = inputs.xmsg.nixosModules.xmsg;
+  # systemd's unit option merge: list definitions concatenate with scalars (nixos/lib/utils.nix).
+  unitOption = lib.mkOptionType {
+    name = "systemd option";
+    merge =
+      loc: defs:
+      if lib.any (d: lib.isList d.value) defs then
+        lib.concatMap (d: lib.toList d.value) defs
+      else
+        lib.mergeEqualOption loc defs;
+  };
   baseModule = {
     options = {
       assertions = lib.mkOption {
         type = lib.types.listOf lib.types.attrs;
+        default = [ ];
+      };
+      networking.firewall.allowedTCPPorts = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
         default = [ ];
       };
       users.users = lib.mkOption {
@@ -85,7 +100,7 @@ let
                 default = { };
               };
               serviceConfig = lib.mkOption {
-                type = lib.types.attrsOf lib.types.unspecified;
+                type = lib.types.attrsOf unitOption;
                 default = { };
               };
             };
@@ -144,13 +159,13 @@ let
     };
   };
 
-  evalModule =
-    serviceCfg:
+  evalModuleWith =
+    extraModules: serviceCfg:
     lib.evalModules {
       specialArgs = {
         inherit pkgs;
       };
-      modules = [
+      modules = extraModules ++ [
         baseModule
         matrixModule
         {
@@ -167,6 +182,9 @@ let
         }
       ];
     };
+
+  # A host imports xmsg's NixOS module next to matrix-xmsg's.
+  evalModule = evalModuleWith [ xmsgModule ];
 
   evalConfig =
     serviceCfg:
@@ -313,30 +331,33 @@ in
           };
         };
         cfg = res.config.services.matrix-xmsg;
-        xmsgSvc = res.config.systemd.services.matrix-xmsg-xmsg;
+        xmsgSvc = res.config.systemd.services.xmsg-matrix;
       in
       {
         expr = {
           dynamicUser = cfg.dynamicUser;
           xmsgSocket = cfg.xmsgSocket;
-          hasXmsgUnit = res.config.systemd.services ? matrix-xmsg-xmsg;
+          hasXmsgUnit = res.config.systemd.services ? xmsg-matrix;
           xmsgUser = xmsgSvc.serviceConfig.User;
           runtimeDir = xmsgSvc.serviceConfig.RuntimeDirectory;
           runtimeDirPreserve = xmsgSvc.serviceConfig.RuntimeDirectoryPreserve;
           xdgRuntimeDir = xmsgSvc.environment.XDG_RUNTIME_DIR;
           requiredBy = xmsgSvc.requiredBy;
           wantedBy = xmsgSvc.wantedBy;
+          type = xmsgSvc.serviceConfig.Type;
+          stateDir = xmsgSvc.serviceConfig.StateDirectory;
+          dbPath = xmsgSvc.environment.XMSG_DB_PATH;
+          home = xmsgSvc.environment.HOME;
+          group = xmsgSvc.serviceConfig.Group;
           hardening = {
             inherit (xmsgSvc.serviceConfig)
               AmbientCapabilities
               CapabilityBoundingSet
-              DevicePolicy
               LockPersonality
               MemoryDenyWriteExecute
               NoNewPrivileges
               PrivateDevices
               PrivateTmp
-              PrivateUsers
               ProtectClock
               ProtectControlGroups
               ProtectHome
@@ -344,6 +365,8 @@ in
               ProtectKernelLogs
               ProtectKernelModules
               ProtectKernelTunables
+              ProtectProc
+              ProcSubset
               ProtectSystem
               RemoveIPC
               RestrictAddressFamilies
@@ -355,7 +378,9 @@ in
               UMask
               ;
           };
-          hasProtectProc = xmsgSvc.serviceConfig ? ProtectProc;
+          # Unset is systemd's default (false / auto); PrivateDevices implies DevicePolicy=closed.
+          setsPrivateUsers = xmsgSvc.serviceConfig ? PrivateUsers;
+          setsDevicePolicy = xmsgSvc.serviceConfig ? DevicePolicy;
         };
         expected = {
           dynamicUser = false;
@@ -369,20 +394,20 @@ in
           runtimeDirPreserve = "yes";
           xdgRuntimeDir = "/run/matrix-xmsg-xmsg";
           requiredBy = [ ];
-          wantedBy = [
-            "matrix-xmsg.service"
-            "multi-user.target"
-          ];
+          wantedBy = [ "multi-user.target" ];
+          type = "notify";
+          stateDir = "matrix-xmsg-xmsg";
+          dbPath = "/var/lib/matrix-xmsg-xmsg/xmsg.db";
+          home = "/var/lib/matrix-xmsg";
+          group = "matrix-xmsg";
           hardening = {
             AmbientCapabilities = "";
             CapabilityBoundingSet = "";
-            DevicePolicy = "closed";
             LockPersonality = true;
             MemoryDenyWriteExecute = true;
             NoNewPrivileges = true;
             PrivateDevices = true;
             PrivateTmp = true;
-            PrivateUsers = false;
             ProtectClock = true;
             ProtectControlGroups = true;
             ProtectHome = true;
@@ -390,12 +415,14 @@ in
             ProtectKernelLogs = true;
             ProtectKernelModules = true;
             ProtectKernelTunables = true;
+            ProtectProc = "invisible";
+            ProcSubset = "pid";
             ProtectSystem = "strict";
             RemoveIPC = true;
             RestrictAddressFamilies = [
+              "AF_UNIX"
               "AF_INET"
               "AF_INET6"
-              "AF_UNIX"
             ];
             RestrictNamespaces = true;
             RestrictRealtime = true;
@@ -406,9 +433,63 @@ in
               "~@privileged"
               "~@resources"
             ];
-            UMask = "0027";
+            UMask = "0077";
           };
-          hasProtectProc = false;
+          setsPrivateUsers = false;
+          setsDevicePolicy = false;
+        };
+      };
+
+    # A host-owned account stays the host's: the instance never declares it (xmsg's createUser).
+    test-own-xmsg-leaves-a-host-user-undeclared =
+      let
+        res = evalModule {
+          user = "alice";
+          xmsg = {
+            enable = true;
+            package = xmsgNoCheck;
+          };
+        };
+      in
+      {
+        expr = {
+          declared = res.config.users.users ? alice;
+          xmsgUser = res.config.systemd.services.xmsg-matrix.serviceConfig.User;
+        };
+        expected = {
+          declared = false;
+          xmsgUser = "alice";
+        };
+      };
+
+    test-own-xmsg-requires-the-xmsg-nixos-module = {
+      expr =
+        let
+          res = evalModuleWith [ ] {
+            xmsg = {
+              enable = true;
+              package = xmsgNoCheck;
+            };
+          };
+        in
+        builtins.elem
+          "services.matrix-xmsg.xmsg.enable runs the daemon as services.xmsg.instances.matrix; import xmsg's NixOS module (xmsg.nixosModules.xmsg) on this host."
+          (map (a: a.message) (builtins.filter (a: !a.assertion) res.config.assertions));
+      expected = true;
+    };
+
+    test-own-xmsg-off-needs-no-xmsg-nixos-module =
+      let
+        res = evalModuleWith [ ] { xmsgSocket = "/run/xmsg"; };
+      in
+      {
+        expr = {
+          assertions = map (a: a.message) (builtins.filter (a: !a.assertion) res.config.assertions);
+          units = lib.attrNames res.config.systemd.services;
+        };
+        expected = {
+          assertions = [ ];
+          units = [ "matrix-xmsg" ];
         };
       };
 
@@ -421,7 +502,7 @@ in
           };
         };
         dir = toString res.config.services.matrix-xmsg.xmsgSocket;
-        xmsgSvc = res.config.systemd.services.matrix-xmsg-xmsg;
+        xmsgSvc = res.config.systemd.services.xmsg-matrix;
         sockets = lib.filterAttrs (
           n: _: lib.hasPrefix "XMSG_" n && lib.hasSuffix "_SOCK" n
         ) xmsgSvc.environment;
@@ -511,7 +592,7 @@ in
 
     test-m28-1-federation-listening-cutover-argv-and-peers =
       let
-        xmsgSvc = cutoverRes.config.systemd.services.matrix-xmsg-xmsg;
+        xmsgSvc = cutoverRes.config.systemd.services.xmsg-matrix;
         peersDrv = lib.head xmsgSvc.restartTriggers;
       in
       {
@@ -547,7 +628,7 @@ in
 
     test-m28-1-federation-outbound-only-omits-fed-listen =
       let
-        xmsgSvc = outboundOnlyRes.config.systemd.services.matrix-xmsg-xmsg;
+        xmsgSvc = outboundOnlyRes.config.systemd.services.xmsg-matrix;
         peersDrv = lib.head xmsgSvc.restartTriggers;
       in
       {
@@ -700,8 +781,8 @@ in
     lib.optionalAttrs (system == "x86_64-linux") {
       checks.peers-check =
         let
-          goodPeersFile = lib.head cutoverRes.config.systemd.services.matrix-xmsg-xmsg.restartTriggers;
-          badPeersDrv = lib.head bothPinAndCaRes.config.systemd.services.matrix-xmsg-xmsg.restartTriggers;
+          goodPeersFile = lib.head cutoverRes.config.systemd.services.xmsg-matrix.restartTriggers;
+          badPeersDrv = lib.head bothPinAndCaRes.config.systemd.services.xmsg-matrix.restartTriggers;
           badPeersFailure = pkgs.testers.testBuildFailure badPeersDrv;
           expectedJson = pkgs.writeText "expected-peers.json" (builtins.toJSON cutoverPeers);
         in
