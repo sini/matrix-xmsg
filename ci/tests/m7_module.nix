@@ -440,6 +440,28 @@ in
         };
       };
 
+    # A host-owned account stays the host's: the instance never declares it (xmsg's createUser).
+    test-own-xmsg-leaves-a-host-user-undeclared =
+      let
+        res = evalModule {
+          user = "alice";
+          xmsg = {
+            enable = true;
+            package = xmsgNoCheck;
+          };
+        };
+      in
+      {
+        expr = {
+          declared = res.config.users.users ? alice;
+          xmsgUser = res.config.systemd.services.xmsg-matrix.serviceConfig.User;
+        };
+        expected = {
+          declared = false;
+          xmsgUser = "alice";
+        };
+      };
+
     test-own-xmsg-requires-the-xmsg-nixos-module = {
       expr =
         let
