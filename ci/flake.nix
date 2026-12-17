@@ -205,15 +205,14 @@
                     buildPhase = "runHook preBuild; runHook postBuild";
                     checkPhase = ''
                       runHook preCheck
-                      cargoWithProfile test --locked --test shared_transport --test gate_idem_retry -- --test-threads=1
-                      python3 scripts/shared_client_mutants.py
-                      python3 scripts/guard_scope_mutants.py
+                      python3 scripts/package_mutants.py
+                      python3 scripts/package_mutants.py --verify
                       runHook postCheck
                     '';
                     installPhase = ''
                       runHook preInstall
                       mkdir -p "$out"
-                      cp -r target/guard-scope-mutants "$out/"
+                      cp -r target/package-mutants "$out/"
                       runHook postInstall
                     '';
                   };

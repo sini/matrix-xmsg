@@ -53,8 +53,12 @@ all five real-case completion markers, then rejects a single-site early-return
 source mutant even though its Rust test harness still reports success. Manifest and lockfile pin checks
 have independent negative controls.
 
-`scripts/shared_client_mutants.py` exercises eight single-site source changes.
-Each case requires a passing baseline and a failure in the named test after the
-edit. Compilation failures and timeouts do not count as mutant kills. Mutation
-results are green locally and in the Nix sandbox (eight of eight in each). Run
-the complete CI suite before landing.
+The hosted `shared-client` CI job runs alongside package and image checks.
+It builds clean oracles once per Cargo configuration and recompiles each
+source mutant using an incremental dev target. The test with the application
+binary keeps that binary in its build. Every case requires the named test to
+pass on clean source and fail with the intended mutation. Compilation errors,
+timeouts and cached executables cannot count as kills. An independent
+completion check requires every case ID exactly once and rejects shortened
+and duplicated receipts. The workflow's `shared_client_only` dispatch runs
+that job by itself.

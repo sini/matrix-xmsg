@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      shared_client_only:
+        description: Run only the shared-client check
+        type: boolean
+        default: false
 
 env:
   FAST_CHECKS: >-
@@ -20,7 +25,7 @@ env:
   PACKAGE_CHECKS: >-
     image
     package
-    shared-client
+  SHARED_CLIENT_CHECKS: shared-client
   INTEGRATION_CHECKS: >-
     integration
     integration-legacy
@@ -38,6 +43,7 @@ env:
 # evaluator divergence is not what its CI tests.
 jobs:
   deps:
+    if: ${{ !inputs.shared_client_only }}
     runs-on: ubuntu-latest
     outputs:
       vm_checks: ${{ steps.coverage.outputs.vm_checks }}
@@ -78,9 +84,10 @@ jobs:
           fi
           read -r -a fast <<< "$FAST_CHECKS"
           read -r -a pkg <<< "$PACKAGE_CHECKS"
+          read -r -a shared <<< "$SHARED_CLIENT_CHECKS"
           read -r -a integ <<< "$INTEGRATION_CHECKS"
           read -r -a vm <<< "$VM_CHECKS"
-          covered=$(printf '%s\n' "${fast[@]}" "${pkg[@]}" "${integ[@]}" "${vm[@]}" | jq -R . | jq -s 'sort | unique')
+          covered=$(printf '%s\n' "${fast[@]}" "${pkg[@]}" "${shared[@]}" "${integ[@]}" "${vm[@]}" | jq -R . | jq -s 'sort | unique')
           if [ "$expected" != "$covered" ]; then
             echo "CI check coverage mismatch!" >&2
             echo "Flake checks (./ci#checks + .#checks): $expected" >&2
@@ -175,6 +182,37 @@ jobs:
           fi
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
           nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci
+
+  shared-client:
+    needs: [deps]
+    if: ${{ !cancelled() && (inputs.shared_client_only || needs.deps.result == 'success') }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ github.token }}
+      - name: Configure Attic substituter
+        env:
+          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
+        run: |
+          if [ -z "${ATTIC_PUBLIC_KEY:-}" ]; then
+            echo "ATTIC_PUBLIC_KEY is not set; skipping Attic substituter configuration"
+            exit 0
+          fi
+          sudo mkdir -p /etc/nix
+          {
+            echo "extra-substituters = https://attic.json64.dev/ci"
+            echo "extra-trusted-public-keys = ${ATTIC_PUBLIC_KEY}"
+          } | sudo tee -a /etc/nix/nix.conf >/dev/null
+          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
+            sudo systemctl restart nix-daemon
+          fi
+      - name: Shared client and source mutants
+        run: nix build -L --no-link --print-out-paths "./ci#checks.x86_64-linux.$SHARED_CLIENT_CHECKS"
 
   integration:
     needs: [deps]
@@ -287,6 +325,7 @@ jobs:
           nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci
 
   fmt:
+    if: ${{ !inputs.shared_client_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
