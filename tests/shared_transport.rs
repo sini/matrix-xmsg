@@ -909,3 +909,120 @@ async fn guard_fails_closed_with_typed_error_when_daemon_lacks_send_service() {
     mock.await.unwrap();
     registration.abort();
 }
+
+#[tokio::test]
+async fn guard_open_mode_still_forwards_on_transient_guard_error() {
+    use matrix_xmsg::bot::{handle_incoming_event_with_guard, BotOutcome};
+    use matrix_xmsg::config::{Config, GuardFailureMode};
+    use matrix_xmsg::matrix::{IncomingMatrixEvent, MockMatrixClient};
+    use matrix_xmsg::store::Store;
+    use matrix_xmsg::xmsg::UnixGuardClient;
+
+    let dir = private_dir();
+    let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+    let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let registration = tokio::spawn(hold_registration(register));
+    let mock = tokio::spawn(async move {
+        let mut s1 = BufReader::new(agent.accept().await.unwrap().0);
+        let mut line1 = String::new();
+        s1.read_line(&mut line1).await.unwrap();
+        let f1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(f1["action"], "send_service", "{f1}");
+        let r1 = json!({
+            "status": "error",
+            "error": "not_found",
+            "detail": "service offline"
+        });
+        s1.get_mut()
+            .write_all(format!("{r1}\n").as_bytes())
+            .await
+            .unwrap();
+
+        let mut s2 = BufReader::new(agent.accept().await.unwrap().0);
+        let mut line2 = String::new();
+        s2.read_line(&mut line2).await.unwrap();
+        let f2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(f2["action"], "reply", "{f2}");
+        let r2 = json!({
+            "status": "ok",
+            "messageId": "fwd-1",
+            "pushedMessageId": "fwd-1"
+        });
+        s2.get_mut()
+            .write_all(format!("{r2}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+
+    let inbox = register_svc(options(dir.path())).await.unwrap();
+    let xmsg = inbox.client();
+    let guard = UnixGuardClient::new(xmsg.as_ref(), 2);
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("bot.db");
+    let toml_cfg = format!(
+        r#"
+        homeserver_url = "https://matrix.example.org"
+        bot_mxid = "@genie:example.org"
+        access_token_file = "/tmp/token"
+        rooms = ["!room:example.org"]
+        trusted_mxids = ["@alice:example.org"]
+        owner_mxid = "@owner:example.org"
+        guard_ref = "genie-guard@fixture"
+        guard_failure_mode = "open"
+        screen_mentions = true
+        screen_solicited = true
+        db_path = "{}"
+        xmsg_socket = "{}"
+    "#,
+        db_path.display(),
+        dir.path().display()
+    );
+    let config = Config::from_toml_str_with_env(&toml_cfg, None).unwrap();
+    assert_eq!(config.guard_failure_mode, GuardFailureMode::Open);
+
+    let store = Store::new(&config.db_path).unwrap();
+    store
+        .bind_solicited_thread("$root", "!room:example.org", "open-req-1", 1)
+        .unwrap();
+
+    let matrix = MockMatrixClient::default();
+    let event = IncomingMatrixEvent {
+        room_id: "!room:example.org".to_string(),
+        event_id: "$line".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie SOLICITED-LINE".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: 2_000_000,
+        thread_root_id: Some("$root".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: Some("$root".to_string()),
+        is_falling_back: false,
+    };
+    let untrusted_ctx = [matrix_xmsg::context::EventMessage {
+        event_id: "$untrusted_ctx".to_string(),
+        sender_mxid: "@public:example.org".to_string(),
+        timestamp_ms: 1_900_000,
+        body: "untrusted thread line".to_string(),
+        thread_root_id: Some("$root".to_string()),
+    }];
+
+    let outcome = handle_incoming_event_with_guard(
+        &event,
+        &untrusted_ctx,
+        &config,
+        &matrix,
+        xmsg.as_ref(),
+        &guard,
+        &store,
+        None,
+    )
+    .await
+    .expect("Open mode must still forward on transient guard errors");
+
+    assert_eq!(outcome, BotOutcome::Forwarded);
+
+    mock.await.unwrap();
+    registration.abort();
+}
