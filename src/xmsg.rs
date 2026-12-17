@@ -747,7 +747,24 @@ impl UnixXmsgClient {
         let agent = self.agent()?;
         let receipt = if let Some(target) = to.trim().strip_prefix("svc:") {
             let qualified = Self::strict_destination(&agent, target).await?;
-            agent.send_service(&qualified, text, key).await?
+            match agent.send_service(&qualified, text, key).await {
+                Ok(receipt) => receipt,
+                Err(ClientError::Refused { code })
+                    if matches!(
+                        code.as_str(),
+                        "unknown_action"
+                            | "unsupported"
+                            | "bad_request"
+                            | "invalid_action"
+                            | "unimplemented"
+                    ) =>
+                {
+                    return Err(AppError::StrictServiceUnsupported(format!(
+                        "daemon refused send_service ({code})"
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
             agent.send(to, text, key).await?
         };

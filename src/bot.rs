@@ -2506,6 +2506,15 @@ async fn screen_forward_context(
                 }))
             }
         }
+        Err(e) if matches!(e, AppError::StrictServiceUnsupported(_)) => {
+            tracing::error!(
+                "Guard-in failed closed for line {} in thread {}: {}",
+                trigger_msg.event_id,
+                thread_root,
+                e
+            );
+            return Err(e);
+        }
         Err(e) => {
             tracing::warn!(
                 "Guard-in failure for line {} in thread {}: {}",
@@ -2798,6 +2807,15 @@ async fn screen_page_messages(
                         ));
                     }
                 }
+            }
+            Err(e) if matches!(e, AppError::StrictServiceUnsupported(_)) => {
+                tracing::error!(
+                    "Guard-in failed closed for page {} in thread {}: {}",
+                    delivery_message_id,
+                    thread_root_id,
+                    e
+                );
+                return Err(e);
             }
             Err(e) => {
                 tracing::warn!(

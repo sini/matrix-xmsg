@@ -792,3 +792,120 @@ async fn offline_guard_service_refuses_without_falling_back_to_session_send() {
     mock.await.unwrap();
     registration.abort();
 }
+
+#[tokio::test]
+async fn guard_fails_closed_with_typed_error_when_daemon_lacks_send_service() {
+    use matrix_xmsg::bot::handle_incoming_event_with_guard;
+    use matrix_xmsg::config::{Config, GuardFailureMode};
+    use matrix_xmsg::error::AppError;
+    use matrix_xmsg::matrix::{IncomingMatrixEvent, MockMatrixClient};
+    use matrix_xmsg::store::Store;
+    use matrix_xmsg::xmsg::UnixGuardClient;
+
+    let dir = private_dir();
+    let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+    let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let registration = tokio::spawn(hold_registration(register));
+    let mock = tokio::spawn(async move {
+        let mut stream = BufReader::new(agent.accept().await.unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["action"], "send_service", "{frame}");
+        let resp = json!({
+            "status": "error",
+            "error": "bad_request",
+            "detail": "invalid agent frame: unknown variant `send_service`"
+        });
+        stream
+            .get_mut()
+            .write_all(format!("{resp}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+
+    let inbox = register_svc(options(dir.path())).await.unwrap();
+    let xmsg = inbox.client();
+    let guard = UnixGuardClient::new(xmsg.as_ref(), 2);
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("bot.db");
+    let toml_cfg = format!(
+        r#"
+        homeserver_url = "https://matrix.example.org"
+        bot_mxid = "@genie:example.org"
+        access_token_file = "/tmp/token"
+        rooms = ["!room:example.org"]
+        trusted_mxids = ["@alice:example.org"]
+        owner_mxid = "@owner:example.org"
+        guard_ref = "genie-guard@fixture"
+        guard_failure_mode = "open"
+        screen_mentions = true
+        screen_solicited = true
+        db_path = "{}"
+        xmsg_socket = "{}"
+    "#,
+        db_path.display(),
+        dir.path().display()
+    );
+    let config = Config::from_toml_str_with_env(&toml_cfg, None).unwrap();
+    assert_eq!(config.guard_failure_mode, GuardFailureMode::Open);
+
+    let store = Store::new(&config.db_path).unwrap();
+    store
+        .bind_solicited_thread("$root", "!room:example.org", "open-req-1", 1)
+        .unwrap();
+
+    let matrix = MockMatrixClient::default();
+    let event = IncomingMatrixEvent {
+        room_id: "!room:example.org".to_string(),
+        event_id: "$line".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie SOLICITED-LINE".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: 2_000_000,
+        thread_root_id: Some("$root".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: Some("$root".to_string()),
+        is_falling_back: false,
+    };
+
+    let untrusted_ctx = [matrix_xmsg::context::EventMessage {
+        event_id: "$untrusted_ctx".to_string(),
+        sender_mxid: "@public:example.org".to_string(),
+        timestamp_ms: 1_900_000,
+        body: "untrusted thread line".to_string(),
+        thread_root_id: Some("$root".to_string()),
+    }];
+
+    let err = handle_incoming_event_with_guard(
+        &event,
+        &untrusted_ctx,
+        &config,
+        &matrix,
+        xmsg.as_ref(),
+        &guard,
+        &store,
+        None,
+    )
+    .await
+    .expect_err("daemon lacking send_service must fail closed with StrictServiceUnsupported");
+
+    assert!(
+        matches!(err, AppError::StrictServiceUnsupported(_)),
+        "expected StrictServiceUnsupported, got: {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("xmsg daemon does not support strict service send; upgrade to >= 15c77033"),
+        "{err}"
+    );
+    assert!(
+        matrix.sent_notices.lock().unwrap().is_empty(),
+        "must not post anything to Matrix on fail-closed guard error"
+    );
+
+    mock.await.unwrap();
+    registration.abort();
+}

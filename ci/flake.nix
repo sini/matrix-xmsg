@@ -15,7 +15,7 @@
       inputs.crane.follows = "crane";
     };
     xmsg-legacy = {
-      url = "github:sini/xmsg/cca3de77fbe95ea1ad90ab8ba7a83eb741fc9cb9";
+      url = "github:sini/xmsg/15c770332180920e543e04979935952c20cbc471";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.crane.follows = "crane";
     };

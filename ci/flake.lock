@@ -789,17 +789,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1792468284,
-        "narHash": "sha256-8nhI6GQZItLKlrWgXn7o3PCXD5DmRYetQZohF0DwY+o=",
+        "lastModified": 1796505484,
+        "narHash": "sha256-mpA7XnRnYlKFw1UBg2uQIFeKyqEfWzVxQTItu+ezFr4=",
         "owner": "sini",
         "repo": "xmsg",
-        "rev": "cca3de77fbe95ea1ad90ab8ba7a83eb741fc9cb9",
+        "rev": "15c770332180920e543e04979935952c20cbc471",
         "type": "github"
       },
       "original": {
         "owner": "sini",
         "repo": "xmsg",
-        "rev": "cca3de77fbe95ea1ad90ab8ba7a83eb741fc9cb9",
+        "rev": "15c770332180920e543e04979935952c20cbc471",
         "type": "github"
       }
     }

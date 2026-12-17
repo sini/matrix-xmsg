@@ -17,6 +17,9 @@ pub enum AppError {
     #[error("{0}")]
     XmsgTransport(#[from] ::xmsg::client::ClientError),
 
+    #[error("xmsg daemon does not support strict service send; upgrade to >= 15c77033 ({0})")]
+    StrictServiceUnsupported(String),
+
     #[error("Store error: {0}")]
     Store(String),
 
