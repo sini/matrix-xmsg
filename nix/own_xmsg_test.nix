@@ -696,16 +696,12 @@ pkgs.testers.nixosTest {
     )
 
     # -------------------------------------------------------------------------
-    # 10. XB1 (F3) — route_guard_reply checks delivery.origin == config.guard_ref
-    #     before resolving the pending channel against real xmsg:
+    # 10. XB1 (F3) — strict send_service refuses a guard session label squatter:
     #     stop mock-guard and start rogue-guard (an instance squatting label
     #     "genie-guard" with sessionId "00000000-0000-4000-8000-000000000bad").
-    #     When matrix-xmsg sends the guard request, real xmsg delivers it to
-    #     rogue-guard and accepts rogue-guard's reply, pushing a reply frame
-    #     with origin.id="00000000-0000-4000-8000-000000000bad" and
-    #     origin.label="genie-guard". route_guard_reply refuses the verdict and
-    #     logs "refused from unauthorized origin"; after mock-guard is restarted,
-    #     the retry succeeds and posts the answer.
+    #     When matrix-xmsg sends the guard request via strict send_service,
+    #     it refuses (`not_found`) before delivering to rogue-guard; after
+    #     mock-guard is restarted, a subsequent mention succeeds.
     # -------------------------------------------------------------------------
     machine.succeed("systemctl stop mock-guard.service && rm -f /run/matrix-xmsg-xmsg/genie-guard.ready")
     machine.succeed("systemctl start rogue-guard.service")
@@ -713,13 +709,16 @@ pkgs.testers.nixosTest {
     inject_matrix_events([
         make_mention("$ev_xb1_f3", "@bot:test.local xb1_f3 untrusted ping", sender="@stranger:test.local", ts_ms=1700000601000),
     ])
-    machine.wait_for_file("/tmp/xb1_f3_rogue_replied", timeout=25)
     machine.wait_until_succeeds(
-        "journalctl -u matrix-xmsg.service | grep -F 'refused from unauthorized origin'",
+        "journalctl -u matrix-xmsg.service | grep -F 'Guard route genie-guard refused'",
         timeout=25,
     )
+    machine.succeed("test ! -e /tmp/xb1_f3_rogue_replied")
     machine.succeed("test $(grep -cF 'xb1_f3_passed_after_spoof_refused' /tmp/matrix_replies.jsonl || true) -eq 0")
     machine.succeed("systemctl start mock-guard.service")
+    inject_matrix_events([
+        make_mention("$ev_xb1_f3_recover", "@bot:test.local xb1_f3 untrusted ping", sender="@stranger:test.local", ts_ms=1700000602000),
+    ])
     machine.wait_until_succeeds(
         "grep -F 'xb1_f3_passed_after_spoof_refused' /tmp/matrix_replies.jsonl",
         timeout=25,
