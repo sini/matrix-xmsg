@@ -744,3 +744,51 @@ async fn startup_warns_for_strict_routes_without_an_advertised_capability() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn offline_guard_service_refuses_without_falling_back_to_session_send() {
+    use matrix_xmsg::xmsg::{GuardClient, GuardContent, GuardEnvelope, UnixGuardClient};
+
+    let dir = private_dir();
+    let register = UnixListener::bind(dir.path().join("register.sock")).unwrap();
+    let agent = UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let registration = tokio::spawn(hold_registration(register));
+    let mock = tokio::spawn(async move {
+        let mut stream = BufReader::new(agent.accept().await.unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["action"], "send_service", "{frame}");
+        assert_eq!(frame["to"], "genie-guard@fixture", "{frame}");
+        let resp = json!({"status": "error", "error": "not_found", "detail": "service offline"});
+        stream
+            .get_mut()
+            .write_all(format!("{resp}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+
+    let inbox = register_svc(options(dir.path())).await.unwrap();
+    let client = inbox.client();
+    let guard = UnixGuardClient::new(client.as_ref(), 2);
+    let err = guard
+        .check_guard(
+            "genie-guard@fixture",
+            &GuardEnvelope {
+                review_scope: None,
+                source: "fixture".into(),
+                history: vec![],
+                content: GuardContent {
+                    sender: Some("@alice:example.org".into()),
+                    tier: Some("public".into()),
+                    text: "hello".into(),
+                },
+            },
+        )
+        .await
+        .expect_err("offline guard service must refuse instead of falling back to send");
+    assert!(err.to_string().contains("not_found"), "{err}");
+
+    mock.await.unwrap();
+    registration.abort();
+}

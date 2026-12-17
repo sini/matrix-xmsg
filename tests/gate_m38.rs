@@ -48,7 +48,7 @@ impl XmsgClient for MockXmsgClient {
         from: &str,
         text: &str,
     ) -> Result<SendResponse, AppError> {
-        if expert_ref == "genie-guard" {
+        if expert_ref.trim().strip_prefix("svc:").unwrap_or(expert_ref) == "genie-guard" {
             return self
                 .guard_transport
                 .as_ref()
@@ -179,7 +179,23 @@ async fn oracle_1_context_request_requiring_inbox_guard_verdict_completes() {
             tokio::spawn(async move {
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                        if val.get("action").and_then(|a| a.as_str()) == Some("send") {
+                        if val.get("action").and_then(|a| a.as_str()) == Some("list") {
+                            let list = json!({
+                                "status": "ok",
+                                "total": 1,
+                                "truncated": false,
+                                "nodes": [{ "node": "sini.test", "status": "ok" }],
+                                "recipients": [{
+                                    "address": "genie-guard@sini.test",
+                                    "kind": "service",
+                                    "status": "live",
+                                    "node": "sini.test",
+                                    "user": "sini"
+                                }]
+                            });
+                            let _ = w.write_all(format!("{list}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        } else if val.get("action").and_then(|a| a.as_str()) == Some("send_service") {
                             let n = counter.fetch_add(1, Ordering::SeqCst);
                             let guard_req_id = format!("01M38GUARDREQ{n:06}");
                             let resp = json!({
@@ -367,7 +383,23 @@ async fn oracle_2_unacked_head_delivery_deadlocks_awaiting_second_delivery_witho
             tokio::spawn(async move {
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                        if val.get("action").and_then(|a| a.as_str()) == Some("send") {
+                        if val.get("action").and_then(|a| a.as_str()) == Some("list") {
+                            let list = json!({
+                                "status": "ok",
+                                "total": 1,
+                                "truncated": false,
+                                "nodes": [{ "node": "sini.test", "status": "ok" }],
+                                "recipients": [{
+                                    "address": "genie-guard@sini.test",
+                                    "kind": "service",
+                                    "status": "live",
+                                    "node": "sini.test",
+                                    "user": "sini"
+                                }]
+                            });
+                            let _ = w.write_all(format!("{list}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        } else if val.get("action").and_then(|a| a.as_str()) == Some("send_service") {
                             let n = counter.fetch_add(1, Ordering::SeqCst);
                             let guard_req_id = format!("01M38GUARDREQ2_{n:06}");
                             let resp = json!({
@@ -1020,7 +1052,23 @@ async fn oracle_5_seventeen_concurrent_context_requests_complete_via_verdict_fas
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                        if val.get("action").and_then(|v| v.as_str()) == Some("send") {
+                        if val.get("action").and_then(|v| v.as_str()) == Some("list") {
+                            let list = json!({
+                                "status": "ok",
+                                "total": 1,
+                                "truncated": false,
+                                "nodes": [{ "node": "sini.test", "status": "ok" }],
+                                "recipients": [{
+                                    "address": "genie-guard@sini.test",
+                                    "kind": "service",
+                                    "status": "live",
+                                    "node": "sini.test",
+                                    "user": "sini"
+                                }]
+                            });
+                            let _ = w.write_all(format!("{list}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        } else if val.get("action").and_then(|v| v.as_str()) == Some("send_service") {
                             let guard_req_id = format!("01M38GUARDREQ5_{n:06}");
                             let resp = json!({
                                 "status": "ok",

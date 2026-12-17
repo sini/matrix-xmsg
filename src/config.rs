@@ -545,7 +545,7 @@ impl Config {
                 .into_iter()
                 .any(|tier| route.ref_for_tier(tier).trim().starts_with("svc:"))
                 || ((route.screen_mentions || route.screen_solicited)
-                    && self.guard_ref.trim().starts_with("svc:"))
+                    && !self.guard_ref.trim().is_empty())
         })
     }
 

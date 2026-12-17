@@ -866,14 +866,49 @@ async fn oracle_9_real_unix_guard_client_integration() {
         let ambiguous = ambiguous.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = agent_listener.accept().await {
-                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let counter = counter.clone();
                 let ambiguous = ambiguous.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut lines = tokio::io::BufReader::new(read_half).lines();
                     if let Ok(Some(line)) = lines.next_line().await {
                         let val: serde_json::Value = serde_json::from_str(&line).unwrap();
-                        assert_eq!(val["to"], "genie-guard", "{val}");
+                        if val["action"] == "list" {
+                            let list = if ambiguous {
+                                json!({
+                                    "status": "ok",
+                                    "total": 2,
+                                    "truncated": false,
+                                    "nodes": [
+                                        { "node": "a.x", "status": "ok" },
+                                        { "node": "b.y", "status": "ok" }
+                                    ],
+                                    "recipients": [
+                                        { "address": "genie-guard@a.x", "kind": "service", "status": "live", "node": "a.x", "user": "sini" },
+                                        { "address": "genie-guard@b.y", "kind": "service", "status": "live", "node": "b.y", "user": "sini" }
+                                    ]
+                                })
+                            } else {
+                                json!({
+                                    "status": "ok",
+                                    "total": 1,
+                                    "truncated": false,
+                                    "nodes": [{ "node": "sini.test", "status": "ok" }],
+                                    "recipients": [{
+                                        "address": "genie-guard@sini.test",
+                                        "kind": "service",
+                                        "status": "live",
+                                        "node": "sini.test",
+                                        "user": "sini"
+                                    }]
+                                })
+                            };
+                            let _ = write_half.write_all(format!("{list}\n").as_bytes()).await;
+                            return;
+                        }
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(val["action"], "send_service", "{val}");
+                        assert_eq!(val["to"], "genie-guard@sini.test", "{val}");
                         assert!(val.get("push_replies").is_none(), "{val}");
                         let resp = if ambiguous {
                             json!({ "status": "error", "error": "ambiguous",

@@ -42,11 +42,31 @@ fn mock_socket(
     let c = counter.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let n = c.fetch_add(1, Ordering::SeqCst);
+            let counter = c.clone();
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut lines = tokio::io::BufReader::new(read_half).lines();
-                if let Ok(Some(_)) = lines.next_line().await {
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let frame: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    if frame["action"] == "list" {
+                        let list = json!({
+                            "status": "ok",
+                            "total": 1,
+                            "truncated": false,
+                            "nodes": [{"node": "sini.test", "status": "ok"}],
+                            "recipients": [{
+                                "address": "genie-guard@sini.test",
+                                "kind": "service",
+                                "status": "live",
+                                "node": "sini.test",
+                                "user": "sini"
+                            }]
+                        });
+                        let _ = write_half.write_all(format!("{list}\n").as_bytes()).await;
+                        let _ = lines.next_line().await;
+                        return;
+                    }
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
                     match answer(n) {
                         Some(resp) => {
                             let _ = write_half.write_all(format!("{resp}\n").as_bytes()).await;

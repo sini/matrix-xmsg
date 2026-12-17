@@ -661,13 +661,31 @@ async fn xb1_f3_route_guard_reply_checks_delivery_origin_matches_guard_ref() {
     // Mock agent.sock: when UnixGuardClient sends to `genie-guard`, return `message_id: "01XB1GUARDREQ01"`
     // and `address: "genie-guard@sini.test"`, then try routing spoofed deliveries before the valid one.
     tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
+        while let Ok((stream, _)) = listener.accept().await {
             let (r, mut w) = stream.into_split();
             let mut lines = tokio::io::BufReader::new(r).lines();
             if let Ok(Some(line)) = lines.next_line().await {
                 let val: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(val["action"], "send");
-                assert_eq!(val["to"], "genie-guard");
+                if val["action"] == "list" {
+                    let list = json!({
+                        "status": "ok",
+                        "total": 1,
+                        "truncated": false,
+                        "nodes": [{ "node": "sini.test", "status": "ok" }],
+                        "recipients": [{
+                            "address": "genie-guard@sini.test",
+                            "kind": "service",
+                            "status": "live",
+                            "node": "sini.test",
+                            "user": "sini"
+                        }]
+                    });
+                    w.write_all(format!("{list}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                    continue;
+                }
+                assert_eq!(val["action"], "send_service");
+                assert_eq!(val["to"], "genie-guard@sini.test");
                 let guard_req_id = "01XB1GUARDREQ01";
                 let resp = json!({
                     "status": "ok",

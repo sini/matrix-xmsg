@@ -1154,9 +1154,14 @@ impl GuardClient for UnixGuardClient<'_> {
         // The map stays locked from the send until the entry is in, so the inbox loop cannot
         // see the verdict before the request is known. The send is bounded, so neither can a
         // stalled agent.sock hold the map, and with it the inbox loop, past `send_timeout`.
+        let strict_ref = if guard_ref.trim().starts_with("svc:") {
+            guard_ref.trim().to_string()
+        } else {
+            format!("svc:{}", guard_ref.trim())
+        };
         let (message_id, rx) = {
             let mut pending = guard_pending().lock().await;
-            let send = self.xmsg.send_message(guard_ref, "", &env_text);
+            let send = self.xmsg.send_message(&strict_ref, "", &env_text);
             let sent = tokio::time::timeout(self.send_timeout, send)
                 .await
                 .map_err(|_| {
