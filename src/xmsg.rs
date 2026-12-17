@@ -389,6 +389,46 @@ impl ReconnectingSvcInbox {
     pub fn current_backoff(&self) -> Duration {
         self.current_backoff
     }
+
+    fn advance_backoff(&mut self) {
+        self.current_backoff = (self.current_backoff * 2).min(self.max_backoff);
+    }
+}
+
+fn jittered_delay(backoff: Duration) -> Duration {
+    let max_ms = backoff.as_millis() as u64;
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let half = max_ms / 2;
+    let span = (max_ms - half).max(1);
+    Duration::from_millis(half + (nanos % span))
+}
+
+pub fn is_permanent_auth_failure(err: &AppError) -> bool {
+    match err {
+        AppError::XmsgAuth(_) => true,
+        AppError::XmsgTransport(::xmsg::client::ClientError::Refused { code }) => {
+            matches!(
+                code.as_str(),
+                "revoked"
+                    | "invalid_token"
+                    | "unauthorized"
+                    | "forbidden"
+                    | "grant_denied"
+                    | "not_authorized"
+                    | "auth_failed"
+                    | "unattested"
+                    | "attestation_unavailable"
+                    | "attestation_binding"
+                    | "peer_uid"
+            ) || code.starts_with("caller_")
+        }
+        _ => false,
+    }
 }
 
 #[async_trait]
@@ -420,16 +460,25 @@ impl SvcInbox for ReconnectingSvcInbox {
                         tracing::info!("Registered on xmsg as {address}");
                     }
                     self.current = Some(inbox);
-                    self.current_backoff = self.min_backoff;
                 }
                 Err(e) => {
+                    if is_permanent_auth_failure(&e) {
+                        tracing::error!(
+                            "Permanent xmsg authentication/authorization failure at {}: {e}",
+                            self.options.register_socket.display()
+                        );
+                        return Err(AppError::XmsgAuth(format!(
+                            "Registration refused permanently ({e}); check service authorization/credentials"
+                        )));
+                    }
+                    let delay = jittered_delay(self.current_backoff);
                     tracing::warn!(
                         "Failed to connect/register on xmsg at {}: {e}; retrying in {:?}",
                         self.options.register_socket.display(),
-                        self.current_backoff
+                        delay
                     );
-                    tokio::time::sleep(self.current_backoff).await;
-                    self.current_backoff = (self.current_backoff * 2).min(self.max_backoff);
+                    tokio::time::sleep(delay).await;
+                    self.advance_backoff();
                     return Ok(None);
                 }
             }
@@ -441,13 +490,19 @@ impl SvcInbox for ReconnectingSvcInbox {
         };
 
         match res {
-            Ok(delivery_opt) => Ok(delivery_opt),
+            Ok(delivery_opt) => {
+                self.current_backoff = self.min_backoff;
+                Ok(delivery_opt)
+            }
             Err(e) => {
+                let delay = jittered_delay(self.current_backoff);
                 tracing::warn!(
-                    "xmsg registration connection lost: {e}; will reconnect with backoff"
+                    "xmsg registration connection lost: {e}; will reconnect in {:?}",
+                    delay
                 );
                 self.current = None;
-                self.current_backoff = self.min_backoff;
+                tokio::time::sleep(delay).await;
+                self.advance_backoff();
                 Ok(None)
             }
         }
@@ -457,10 +512,14 @@ impl SvcInbox for ReconnectingSvcInbox {
         match self.current.as_mut() {
             Some(inbox) => {
                 let res = inbox.ack(message_id).await;
-                if let Err(ref e) = res {
-                    tracing::warn!("Failed to ack delivery {message_id} on xmsg: {e}");
-                    self.current = None;
-                    self.current_backoff = self.min_backoff;
+                match &res {
+                    Ok(()) => {
+                        self.current_backoff = self.min_backoff;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to ack delivery {message_id} on xmsg: {e}");
+                        self.current = None;
+                    }
                 }
                 res
             }
@@ -1295,5 +1354,213 @@ mod tests {
             vec!["review", "orchestrator.proj"]
         );
         assert!(parsed.coverage.as_ref().is_some_and(|c| c.complete));
+    }
+
+    fn bind_test_register_socket(path: &std::path::Path) -> std::os::unix::net::UnixListener {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener
+    }
+
+    fn test_inbox_options(dir: &std::path::Path) -> ClientOptions {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ClientOptions {
+            register_socket: dir.join("register.sock"),
+            agent_socket: dir.join("agent.sock"),
+            max_frame_bytes: 1024 * 1024,
+            operation_timeout: Duration::from_secs(2),
+            service: "matrix-test".into(),
+            expected_node: None,
+            daemon_uid: ::xmsg::client::current_uid(),
+        }
+    }
+
+    fn register_ok_frame() -> &'static str {
+        r#"{"status":"ok","node":"test-node","address":"matrix-test@test-node"}"#
+    }
+
+    #[tokio::test]
+    async fn reconnecting_inbox_grows_backoff_on_poll_loss_until_useful_poll_then_resets() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = test_inbox_options(dir.path());
+        let listener = bind_test_register_socket(&opts.register_socket);
+
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                writeln!(stream, "{}", register_ok_frame()).unwrap();
+                if attempt < 2 {
+                    // Drop connection before answering poll -> poll loss.
+                    drop(stream);
+                } else {
+                    let mut poll_req = String::new();
+                    reader.read_line(&mut poll_req).unwrap();
+                    writeln!(stream, r#"{{"action":"timeout"}}"#).unwrap();
+                }
+            }
+        });
+
+        let mut inbox = ReconnectingSvcInbox::new(opts)
+            .with_backoff(Duration::from_millis(20), Duration::from_millis(160));
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(20));
+
+        // Attempt 1: connects + registers, then poll fails -> backoff grows to 40ms (not reset!).
+        assert!(inbox.poll(1).await.unwrap().is_none());
+        assert!(!inbox.is_connected());
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(40));
+
+        // Attempt 2: connects + registers, then poll fails -> backoff grows to 80ms.
+        assert!(inbox.poll(1).await.unwrap().is_none());
+        assert!(!inbox.is_connected());
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(80));
+
+        // Attempt 3: connects + registers, then empty poll succeeds -> resets to 20ms.
+        assert!(inbox.poll(1).await.unwrap().is_none());
+        assert!(inbox.is_connected());
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(20));
+
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnecting_inbox_registration_retries_are_jittered_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = test_inbox_options(dir.path());
+        // No socket bound -> transient connect failure on every attempt.
+        let mut inbox = ReconnectingSvcInbox::new(opts)
+            .with_backoff(Duration::from_millis(20), Duration::from_millis(50));
+
+        for _ in 0..4 {
+            let delay = jittered_delay(Duration::from_millis(40));
+            assert!(
+                delay >= Duration::from_millis(20) && delay <= Duration::from_millis(40),
+                "jittered delay out of [d/2, d]: {delay:?}"
+            );
+            assert!(inbox.poll(1).await.unwrap().is_none());
+        }
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn reconnecting_inbox_stops_on_permanent_auth_failure_without_retry() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opts = test_inbox_options(dir.path());
+        let listener = bind_test_register_socket(&opts.register_socket);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writeln!(stream, r#"{{"status":"error","error":"revoked"}}"#).unwrap();
+        });
+
+        let mut inbox = ReconnectingSvcInbox::new(opts)
+            .with_backoff(Duration::from_millis(20), Duration::from_millis(80));
+        let err = inbox.poll(1).await.unwrap_err();
+        assert!(matches!(err, AppError::XmsgAuth(_)), "got {err:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnecting_inbox_recovers_after_daemon_restart_without_error() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = test_inbox_options(dir.path());
+        let sock_path = opts.register_socket.clone();
+
+        let mut inbox = ReconnectingSvcInbox::new(opts)
+            .with_backoff(Duration::from_millis(15), Duration::from_millis(60));
+
+        // Daemon is absent (e.g. restarting) -> transient error, no panic/Err.
+        assert!(inbox.poll(1).await.unwrap().is_none());
+        assert!(!inbox.is_connected());
+
+        // Daemon comes back and answers poll.
+        let listener = bind_test_register_socket(&sock_path);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writeln!(stream, "{}", register_ok_frame()).unwrap();
+            let mut poll_req = String::new();
+            reader.read_line(&mut poll_req).unwrap();
+            writeln!(stream, r#"{{"action":"timeout"}}"#).unwrap();
+        });
+
+        assert!(inbox.poll(1).await.unwrap().is_none());
+        assert!(inbox.is_connected());
+        assert_eq!(inbox.current_backoff(), Duration::from_millis(15));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnecting_inbox_preserves_durable_dedup_across_recovery() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = test_inbox_options(dir.path());
+        let listener = bind_test_register_socket(&opts.register_socket);
+        let delivery_msg = r#"{"action":"deliver","messageId":"01MSG_STABLE_1","fromName":"alice@node","text":"hello","envelope":"","origin":{"service":"alice","node":"node"}}"#;
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: delivers 01MSG_STABLE_1, then drops before ack.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let mut line = String::new();
+            r1.read_line(&mut line).unwrap();
+            writeln!(s1, "{}", register_ok_frame()).unwrap();
+            line.clear();
+            r1.read_line(&mut line).unwrap();
+            writeln!(s1, "{delivery_msg}").unwrap();
+            drop(s1);
+
+            // Connection 2 (after recovery): redelivers 01MSG_STABLE_1 with identical ID.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            line.clear();
+            r2.read_line(&mut line).unwrap();
+            writeln!(s2, "{}", register_ok_frame()).unwrap();
+            line.clear();
+            r2.read_line(&mut line).unwrap();
+            writeln!(s2, "{delivery_msg}").unwrap();
+        });
+
+        let mut inbox = ReconnectingSvcInbox::new(opts)
+            .with_backoff(Duration::from_millis(10), Duration::from_millis(40));
+        let first = inbox.poll(1).await.unwrap().unwrap();
+        assert_eq!(first.message_id, "01MSG_STABLE_1");
+        assert!(inbox.ack(&first.message_id).await.is_err());
+        assert!(!inbox.is_connected());
+
+        let second = inbox.poll(1).await.unwrap().unwrap();
+        assert_eq!(second.message_id, "01MSG_STABLE_1");
+
+        // Durable store deduplicates the stable delivery ID across recovery.
+        let store = crate::store::Store::new_in_memory().unwrap();
+        store
+            .record_bot_message(&first.message_id, "!room:example.org", 1_700_000_000)
+            .unwrap();
+        assert_eq!(
+            store.get_bot_message_thread(&second.message_id).unwrap(),
+            Some("!room:example.org".to_string())
+        );
+
+        server.join().unwrap();
     }
 }

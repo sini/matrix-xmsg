@@ -11,6 +11,9 @@ pub enum AppError {
     #[error("xmsg client error: {0}")]
     Xmsg(String),
 
+    #[error("xmsg authentication failure: {0}")]
+    XmsgAuth(String),
+
     #[error("{0}")]
     XmsgTransport(#[from] ::xmsg::client::ClientError),
 
