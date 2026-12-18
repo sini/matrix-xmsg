@@ -588,6 +588,18 @@ async fn oracle_3_edit_produces_m_replace_on_original_event_both_arrival_paths()
     .await
     .unwrap();
     assert_eq!(out_edit_1, BotOutcome::Edited);
+    let receipt_1: Value = serde_json::from_str(
+        &xmsg
+            .replies
+            .lock()
+            .unwrap()
+            .last()
+            .expect("edit receipt 1")
+            .1,
+    )
+    .unwrap();
+    assert_eq!(receipt_1["edited"], "01REPLY_O3");
+    assert_eq!(receipt_1["event_id"], "$bot_post_o3");
 
     // Cell 3b: Edit arriving as a `reply` (`in_reply_to: Some(...)`)
     let edit_via_reply = SvcDelivery {
@@ -632,7 +644,7 @@ async fn oracle_3_edit_produces_m_replace_on_original_event_both_arrival_paths()
         .as_str()
         .unwrap_or("")
         .contains("Updated answer with [Alice](https://matrix.to/#/@alice:example.org)"));
-    assert!(new_content_1["body"]
+    assert!(!new_content_1["body"]
         .as_str()
         .unwrap_or("")
         .contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
@@ -648,6 +660,410 @@ async fn oracle_3_edit_produces_m_replace_on_original_event_both_arrival_paths()
         .as_str()
         .unwrap_or("")
         .contains("Second revision via reply"));
+    assert!(!edit2_body["m.new_content"]["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+}
+
+#[tokio::test]
+async fn oracle_3b_edit_preserves_controls_only_when_original_reply_had_them() {
+    let server = MockServer::start().await;
+    setup_homeserver_with_rooms(&server).await;
+
+    let config = test_config(&server.uri(), PathBuf::from(":memory:"));
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = RecordingXmsgClient::default();
+    let mut inbox = RecordingInbox::default();
+    let sdk = synced_sdk_client(&config).await;
+
+    record_forward(&store, "01FWD_O3B_EXP", "!public:example.org", "$root_o3b");
+    record_forward(&store, "01FWD_O3B_PLN", "!public:example.org", "$root_o3b");
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/send/m\.room\.message/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$bot_post_o3b_exp"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let expert_reply = SvcDelivery {
+        message_id: "01REPLY_O3B_EXP".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "answer": "Initial expert answer",
+            "tier": "expert",
+            "confidence": 0.90
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: Some("01FWD_O3B_EXP".to_string()),
+    };
+    let out = handle_inbox_delivery_with_xmsg(
+        &expert_reply,
+        &config,
+        &sdk,
+        &store,
+        &xmsg,
+        &mut inbox,
+        1000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, BotOutcome::Replied);
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/event/\$bot_post_o3b_exp$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "m.room.message",
+            "event_id": "$bot_post_o3b_exp",
+            "sender": "@genie:example.org",
+            "room_id": "!public:example.org",
+            "origin_server_ts": 1000,
+            "content": {
+                "msgtype": "m.notice",
+                "body": "[expert review]\nInitial expert answer\n\nexpert review · confidence 0.90\nControls: ✅ accept · 🔍 deeper · !deeper"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/send/m\.room\.message/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$bot_post_o3b_pln"
+        })))
+        .mount(&server)
+        .await;
+
+    let edit_expert = SvcDelivery {
+        message_id: "01EDIT_O3B_EXP".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "edit": "01REPLY_O3B_EXP",
+            "answer": "Updated expert answer",
+            "tier": "expert",
+            "confidence": 0.95
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    let out_edit_exp = handle_inbox_delivery_with_xmsg(
+        &edit_expert,
+        &config,
+        &sdk,
+        &store,
+        &xmsg,
+        &mut inbox,
+        1010,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_edit_exp, BotOutcome::Edited);
+
+    let plain_reply = SvcDelivery {
+        message_id: "01REPLY_O3B_PLN".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: "Initial plain answer".to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: Some("01FWD_O3B_PLN".to_string()),
+    };
+    let out_pln = handle_inbox_delivery_with_xmsg(
+        &plain_reply,
+        &config,
+        &sdk,
+        &store,
+        &xmsg,
+        &mut inbox,
+        1020,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_pln, BotOutcome::Replied);
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/event/\$bot_post_o3b_pln$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "m.room.message",
+            "event_id": "$bot_post_o3b_pln",
+            "sender": "@genie:example.org",
+            "room_id": "!public:example.org",
+            "origin_server_ts": 1020,
+            "content": {
+                "msgtype": "m.notice",
+                "body": "Initial plain answer"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let edit_plain = SvcDelivery {
+        message_id: "01EDIT_O3B_PLN".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "edit": "01REPLY_O3B_PLN",
+            "answer": "Updated plain answer"
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    let out_edit_pln = handle_inbox_delivery_with_xmsg(
+        &edit_plain,
+        &config,
+        &sdk,
+        &store,
+        &xmsg,
+        &mut inbox,
+        1030,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_edit_pln, BotOutcome::Edited);
+
+    let reqs = server.received_requests().await.unwrap();
+    let msg_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path().contains("/send/m.room.message/"))
+        .collect();
+    assert_eq!(msg_reqs.len(), 4);
+
+    let edit_exp_body: Value = serde_json::from_slice(&msg_reqs[1].body).unwrap();
+    let exp_new = edit_exp_body["m.new_content"]["body"]
+        .as_str()
+        .unwrap_or("");
+    assert!(exp_new.contains("[expert review]"));
+    assert!(exp_new.contains("Updated expert answer"));
+    assert!(exp_new.contains("expert review · confidence 0.95"));
+    assert!(exp_new.contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+
+    let edit_pln_body: Value = serde_json::from_slice(&msg_reqs[3].body).unwrap();
+    let pln_new = edit_pln_body["m.new_content"]["body"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(pln_new, "Updated plain answer");
+    assert!(!pln_new.contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+}
+
+#[tokio::test]
+async fn oracle_3c_edited_events_render_latest_body_in_context_and_resync() {
+    let server = MockServer::start().await;
+    setup_homeserver_with_rooms(&server).await;
+
+    let config = test_config(&server.uri(), PathBuf::from(":memory:"));
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = RecordingXmsgClient::default();
+    let sdk = synced_sdk_client(&config).await;
+
+    let root_ev = json!({
+        "type": "m.room.message",
+        "event_id": "$root_o3c",
+        "sender": "@alice:example.org",
+        "room_id": "!public:example.org",
+        "origin_server_ts": 1000,
+        "content": { "msgtype": "m.text", "body": "@genie:example.org initial question" }
+    });
+    let bot_ev = json!({
+        "type": "m.room.message",
+        "event_id": "$bot_post_o3c",
+        "sender": "@genie:example.org",
+        "room_id": "!public:example.org",
+        "origin_server_ts": 2000,
+        "content": {
+            "msgtype": "m.notice",
+            "body": "Original bot answer",
+            "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": "$root_o3c",
+                "is_falling_back": true,
+                "m.in_reply_to": { "event_id": "$root_o3c" }
+            }
+        }
+    });
+    let user_ev = json!({
+        "type": "m.room.message",
+        "event_id": "$user_post_o3c",
+        "sender": "@alice:example.org",
+        "room_id": "!public:example.org",
+        "origin_server_ts": 3000,
+        "content": {
+            "msgtype": "m.text",
+            "body": "Original user question",
+            "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": "$root_o3c",
+                "is_falling_back": true,
+                "m.in_reply_to": { "event_id": "$bot_post_o3c" }
+            }
+        }
+    });
+    let bot_edit_ev = json!({
+        "type": "m.room.message",
+        "event_id": "$bot_edit_o3c",
+        "sender": "@genie:example.org",
+        "room_id": "!public:example.org",
+        "origin_server_ts": 4000,
+        "content": {
+            "msgtype": "m.notice",
+            "body": "* Edited bot answer",
+            "m.new_content": { "msgtype": "m.notice", "body": "Edited bot answer" },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$bot_post_o3c" }
+        }
+    });
+    let user_edit_ev = json!({
+        "type": "m.room.message",
+        "event_id": "$user_edit_o3c",
+        "sender": "@alice:example.org",
+        "room_id": "!public:example.org",
+        "origin_server_ts": 5000,
+        "content": {
+            "msgtype": "m.text",
+            "body": "* Edited user question",
+            "m.new_content": { "msgtype": "m.text", "body": "Edited user question" },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$user_post_o3c" }
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/messages$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk": [user_edit_ev, bot_edit_ev, user_ev, bot_ev, root_ev],
+            "start": "s1",
+            "end": "e1"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/event/\$root_o3c$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(root_ev.clone()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v1/rooms/!public(%3A|:)example\.org/relations/\$root_o3c/m\.thread$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk": [bot_ev, user_ev]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v1/rooms/!public(%3A|:)example\.org/relations/\$bot_post_o3c/m\.replace$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk": [bot_edit_ev]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v1/rooms/!public(%3A|:)example\.org/relations/\$user_post_o3c/m\.replace$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk": [user_edit_ev]
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. fetch_history folds m.replace into original events and omits replacement stubs.
+    use matrix_xmsg::matrix::MatrixClient;
+    let history = sdk.fetch_history("!public:example.org", 20).await.unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1].body, "Edited bot answer");
+    assert_eq!(history[2].body, "Edited user question");
+
+    // 2. Forwarded context renders the edited bodies.
+    let _ = store.record_bot_message("$bot_post_o3c", "$root_o3c", 2000);
+    let followup = matrix_xmsg::matrix::IncomingMatrixEvent {
+        room_id: "!public:example.org".to_string(),
+        event_id: "$followup_o3c".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie:example.org follow-up".to_string(),
+        formatted_body: None,
+        mentions: None,
+        timestamp_ms: 6000,
+        thread_root_id: Some("$root_o3c".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: true,
+    };
+    let out_fwd =
+        matrix_xmsg::bot::handle_incoming_event(&followup, &history, &config, &sdk, &xmsg, &store)
+            .await
+            .unwrap();
+    assert_eq!(out_fwd, BotOutcome::Forwarded);
+    let fwd_text = xmsg.sent_messages.lock().unwrap()[0].2.clone();
+    assert!(fwd_text.contains("Edited bot answer"), "got: {fwd_text}");
+    assert!(fwd_text.contains("Edited user question"), "got: {fwd_text}");
+    assert!(!fwd_text.contains("Original bot answer"), "got: {fwd_text}");
+    assert!(
+        !fwd_text.contains("Original user question"),
+        "got: {fwd_text}"
+    );
+
+    // 3. Thread resync renders the edited bodies.
+    let mut inbox = RecordingInbox::default();
+    let resync_del = SvcDelivery {
+        message_id: "01RESYNC_O3C".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({ "resync": true }).to_string(),
+        envelope: String::new(),
+        origin: Some(author_origin()),
+        in_reply_to: Some("01M24FWD0001".to_string()),
+    };
+    let out_resync = handle_inbox_delivery_with_xmsg(
+        &resync_del,
+        &config,
+        &sdk,
+        &store,
+        &xmsg,
+        &mut inbox,
+        6010,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_resync, BotOutcome::Resynced);
+    let resync_text = xmsg.replies.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        resync_text.contains("Edited bot answer"),
+        "got: {resync_text}"
+    );
+    assert!(
+        resync_text.contains("Edited user question"),
+        "got: {resync_text}"
+    );
+    assert!(
+        !resync_text.contains("Original bot answer"),
+        "got: {resync_text}"
+    );
+    assert!(
+        !resync_text.contains("Original user question"),
+        "got: {resync_text}"
+    );
 }
 
 // =============================================================================

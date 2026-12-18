@@ -72,6 +72,15 @@ pub trait MatrixClient: Send + Sync {
             .map(|m| (m, None)))
     }
 
+    /// Fetches the original (pre-`m.replace`) body of an event when available.
+    async fn fetch_original_event_body(
+        &self,
+        _room_id: &str,
+        _event_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
     /// Fetches a single page of thread relations for a given thread root.
     /// Returns (events_in_page, next_batch_token).
     async fn fetch_thread_relations_page(
@@ -775,9 +784,30 @@ impl MatrixSdkClient {
     }
 }
 
+struct ReplacementUpdate {
+    target_event_id: String,
+    sender_mxid: String,
+    timestamp_ms: i64,
+    new_body: String,
+}
+
+enum ParsedTimelineItem {
+    Message(EventMessage, Option<String>),
+    Replacement(ReplacementUpdate),
+}
+
 pub fn parse_timeline_event_with_reply(
     event: matrix_sdk::ruma::events::AnySyncTimelineEvent,
 ) -> Option<(EventMessage, Option<String>)> {
+    match parse_timeline_item(event) {
+        Some(ParsedTimelineItem::Message(msg, reply_to)) => Some((msg, reply_to)),
+        _ => None,
+    }
+}
+
+fn parse_timeline_item(
+    event: matrix_sdk::ruma::events::AnySyncTimelineEvent,
+) -> Option<ParsedTimelineItem> {
     use matrix_sdk::ruma::events::room::encrypted::Relation as EncryptedRelation;
     use matrix_sdk::ruma::events::room::message::Relation;
     use matrix_sdk::ruma::events::{
@@ -788,6 +818,20 @@ pub fn parse_timeline_event_with_reply(
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
             SyncMessageLikeEvent::Original(orig),
         )) => {
+            if let Some(Relation::Replacement(repl)) = &orig.content.relates_to {
+                let raw_body = repl.new_content.msgtype.body();
+                let safe_body = if raw_body == crate::context::UNDECRYPTABLE_BODY_SENTINEL {
+                    String::new()
+                } else {
+                    raw_body.to_string()
+                };
+                return Some(ParsedTimelineItem::Replacement(ReplacementUpdate {
+                    target_event_id: repl.event_id.to_string(),
+                    sender_mxid: orig.sender.to_string(),
+                    timestamp_ms: u64::from(orig.origin_server_ts.0) as i64,
+                    new_body: safe_body,
+                }));
+            }
             let (thread_root_id, reply_to_id) = match &orig.content.relates_to {
                 Some(Relation::Thread(t)) => {
                     let reply_id = if !t.is_falling_back {
@@ -806,7 +850,7 @@ pub fn parse_timeline_event_with_reply(
             } else {
                 raw_body.to_string()
             };
-            Some((
+            Some(ParsedTimelineItem::Message(
                 EventMessage {
                     event_id: orig.event_id.to_string(),
                     sender_mxid: orig.sender.to_string(),
@@ -834,7 +878,7 @@ pub fn parse_timeline_event_with_reply(
                 }
                 _ => (None, None),
             };
-            Some((
+            Some(ParsedTimelineItem::Message(
                 EventMessage::new_undecryptable(
                     orig.event_id.to_string(),
                     orig.sender.to_string(),
@@ -1113,52 +1157,155 @@ pub fn build_notice_content(
     content
 }
 
-async fn parse_fetched_timeline_event(
+async fn extract_bundled_replacement(
     room: &matrix_sdk::Room,
-    timeline_event: matrix_sdk::deserialized_responses::TimelineEvent,
-) -> Option<(EventMessage, Option<String>)> {
+    timeline_event: &matrix_sdk::deserialized_responses::TimelineEvent,
+) -> Option<ReplacementUpdate> {
+    use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+    use matrix_sdk::ruma::events::AnySyncTimelineEvent;
+
+    let unsigned = timeline_event
+        .raw()
+        .get_field::<serde_json::Value>("unsigned")
+        .ok()??;
+    let repl_val = unsigned.get("m.relations")?.get("m.replace")?.clone();
+    let raw_repl: matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent> =
+        serde_json::from_value(repl_val).ok()?;
+    let sync_ev = raw_repl.deserialize().ok()?;
+    match parse_timeline_item(sync_ev) {
+        Some(ParsedTimelineItem::Replacement(repl)) => Some(repl),
+        Some(ParsedTimelineItem::Message(msg, _)) if msg.is_undecryptable() => {
+            let raw_encrypted: matrix_sdk::ruma::serde::Raw<OriginalSyncRoomEncryptedEvent> =
+                raw_repl.cast_unchecked();
+            let decrypted = room.decrypt_event(&raw_encrypted, None).await.ok()?;
+            let dec_sync = decrypted.raw().deserialize().ok()?;
+            match parse_timeline_item(dec_sync) {
+                Some(ParsedTimelineItem::Replacement(repl)) => Some(repl),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn parse_fetched_timeline_item_raw(
+    room: &matrix_sdk::Room,
+    timeline_event: &matrix_sdk::deserialized_responses::TimelineEvent,
+) -> Option<ParsedTimelineItem> {
     use futures_util::StreamExt;
     use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 
     let sync_event = timeline_event.raw().deserialize().ok()?;
-    let (msg, reply_to) = parse_timeline_event_with_reply(sync_event)?;
-    if !msg.is_undecryptable() {
-        return Some((msg, reply_to));
-    }
+    let mut item = parse_timeline_item(sync_event)?;
+    let is_undecryptable = matches!(
+        &item,
+        ParsedTimelineItem::Message(msg, _) if msg.is_undecryptable()
+    );
+    if is_undecryptable {
+        let raw_encrypted: matrix_sdk::ruma::serde::Raw<OriginalSyncRoomEncryptedEvent> =
+            timeline_event.raw().clone().cast_unchecked();
 
-    let raw_encrypted: matrix_sdk::ruma::serde::Raw<OriginalSyncRoomEncryptedEvent> =
-        timeline_event.raw().clone().cast_unchecked();
+        let mut keys_stream = room.client().encryption().room_keys_received_stream().await;
 
-    let mut keys_stream = room.client().encryption().room_keys_received_stream().await;
-
-    if let Ok(decrypted) = room.decrypt_event(&raw_encrypted, None).await {
-        if let Ok(dec_sync) = decrypted.raw().deserialize() {
-            if let Some(parsed) = parse_timeline_event_with_reply(dec_sync) {
-                if !parsed.0.is_undecryptable() {
-                    return Some(parsed);
+        let mut decrypted_item = None;
+        if let Ok(decrypted) = room.decrypt_event(&raw_encrypted, None).await {
+            if let Ok(dec_sync) = decrypted.raw().deserialize() {
+                if let Some(parsed) = parse_timeline_item(dec_sync) {
+                    if !matches!(&parsed, ParsedTimelineItem::Message(m, _) if m.is_undecryptable())
+                    {
+                        decrypted_item = Some(parsed);
+                    }
                 }
             }
         }
-    }
 
-    if let Some(ref mut stream) = keys_stream {
-        if room.client().encryption().backups().are_enabled().await {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-            while let Ok(Some(_)) = tokio::time::timeout_at(deadline, stream.next()).await {
-                if let Ok(decrypted) = room.decrypt_event(&raw_encrypted, None).await {
-                    if let Ok(dec_sync) = decrypted.raw().deserialize() {
-                        if let Some(parsed) = parse_timeline_event_with_reply(dec_sync) {
-                            if !parsed.0.is_undecryptable() {
-                                return Some(parsed);
+        if decrypted_item.is_none() {
+            if let Some(ref mut stream) = keys_stream {
+                if room.client().encryption().backups().are_enabled().await {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while let Ok(Some(_)) = tokio::time::timeout_at(deadline, stream.next()).await {
+                        if let Ok(decrypted) = room.decrypt_event(&raw_encrypted, None).await {
+                            if let Ok(dec_sync) = decrypted.raw().deserialize() {
+                                if let Some(parsed) = parse_timeline_item(dec_sync) {
+                                    if !matches!(
+                                        &parsed,
+                                        ParsedTimelineItem::Message(m, _) if m.is_undecryptable()
+                                    ) {
+                                        decrypted_item = Some(parsed);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+
+        if let Some(parsed) = decrypted_item {
+            item = parsed;
+        }
     }
 
-    Some((msg, reply_to))
+    Some(item)
+}
+
+async fn parse_fetched_timeline_item(
+    room: &matrix_sdk::Room,
+    timeline_event: matrix_sdk::deserialized_responses::TimelineEvent,
+) -> Option<(ParsedTimelineItem, bool)> {
+    let mut item = parse_fetched_timeline_item_raw(room, &timeline_event).await?;
+
+    let mut had_bundled_replacement = false;
+    if let ParsedTimelineItem::Message(ref mut msg, _) = item {
+        if !msg.is_undecryptable() {
+            if let Some(repl) = extract_bundled_replacement(room, &timeline_event).await {
+                if repl.target_event_id == msg.event_id && repl.sender_mxid == msg.sender_mxid {
+                    msg.body = repl.new_body;
+                    had_bundled_replacement = true;
+                }
+            }
+        }
+    }
+
+    Some((item, had_bundled_replacement))
+}
+
+async fn fetch_latest_replacement_body(
+    room: &matrix_sdk::Room,
+    target_event_id: &str,
+    sender_mxid: &str,
+) -> Option<String> {
+    use matrix_sdk::room::{IncludeRelations, RelationsOptions};
+    use matrix_sdk::ruma::api::Direction;
+    use matrix_sdk::ruma::events::relation::RelationType;
+    use matrix_sdk::ruma::{EventId, UInt};
+
+    let e_id = <&EventId>::try_from(target_event_id).ok()?;
+    let opts = RelationsOptions {
+        from: None,
+        dir: Direction::Forward,
+        limit: Some(UInt::new(50).unwrap_or(UInt::MAX)),
+        include_relations: IncludeRelations::RelationsOfType(RelationType::Replacement),
+        recurse: false,
+    };
+    let relations = room.relations(e_id.to_owned(), opts).await.ok()?;
+    let mut best: Option<ReplacementUpdate> = None;
+    for ev in relations.chunk {
+        if let Some((ParsedTimelineItem::Replacement(repl), _)) =
+            parse_fetched_timeline_item(room, ev).await
+        {
+            if repl.target_event_id == target_event_id
+                && repl.sender_mxid == sender_mxid
+                && best
+                    .as_ref()
+                    .is_none_or(|b| repl.timestamp_ms >= b.timestamp_ms)
+            {
+                best = Some(repl);
+            }
+        }
+    }
+    best.map(|r| r.new_body)
 }
 
 #[async_trait]
@@ -1390,12 +1537,24 @@ impl MatrixClient for MatrixSdkClient {
             .map_err(|e| AppError::Matrix(format!("Failed to fetch room messages: {e}")))?;
 
         let mut messages = Vec::new();
+        let mut replacements = Vec::new();
         for ev in res.chunk {
-            if let Some((msg, _)) = parse_fetched_timeline_event(&room, ev).await {
-                messages.push(msg);
+            match parse_fetched_timeline_item(&room, ev).await {
+                Some((ParsedTimelineItem::Message(msg, _), _)) => messages.push(msg),
+                Some((ParsedTimelineItem::Replacement(repl), _)) => replacements.push(repl),
+                None => {}
             }
         }
         messages.reverse();
+        replacements.sort_by_key(|r| r.timestamp_ms);
+        for repl in replacements {
+            if let Some(msg) = messages
+                .iter_mut()
+                .find(|m| m.event_id == repl.target_event_id && m.sender_mxid == repl.sender_mxid)
+            {
+                msg.body = repl.new_body;
+            }
+        }
         Ok(messages)
     }
 
@@ -1579,7 +1738,20 @@ impl MatrixClient for MatrixSdkClient {
         };
 
         match room.event(e_id, None).await {
-            Ok(timeline_event) => Ok(parse_fetched_timeline_event(&room, timeline_event).await),
+            Ok(timeline_event) => match parse_fetched_timeline_item(&room, timeline_event).await {
+                Some((ParsedTimelineItem::Message(mut msg, reply_to), had_bundled)) => {
+                    if !had_bundled && !msg.is_undecryptable() {
+                        if let Some(new_body) =
+                            fetch_latest_replacement_body(&room, &msg.event_id, &msg.sender_mxid)
+                                .await
+                        {
+                            msg.body = new_body;
+                        }
+                    }
+                    Ok(Some((msg, reply_to)))
+                }
+                _ => Ok(None),
+            },
             Err(e) => {
                 tracing::debug!(
                     "Failed to fetch event {} in room {}: {}",
@@ -1589,6 +1761,34 @@ impl MatrixClient for MatrixSdkClient {
                 );
                 Ok(None)
             }
+        }
+    }
+
+    async fn fetch_original_event_body(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        use matrix_sdk::ruma::{EventId, RoomId};
+
+        let r_id = <&RoomId>::try_from(room_id)
+            .map_err(|e| AppError::Matrix(format!("Invalid room ID '{room_id}': {e}")))?;
+        let e_id = <&EventId>::try_from(event_id)
+            .map_err(|e| AppError::Matrix(format!("Invalid event ID '{event_id}': {e}")))?;
+
+        let Some(room) = self.client.get_room(r_id) else {
+            return Ok(None);
+        };
+        match room.event(e_id, None).await {
+            Ok(timeline_event) => {
+                match parse_fetched_timeline_item_raw(&room, &timeline_event).await {
+                    Some(ParsedTimelineItem::Message(msg, _)) if !msg.is_undecryptable() => {
+                        Ok(Some(msg.body))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Err(_) => Ok(None),
         }
     }
 
@@ -1630,7 +1830,16 @@ impl MatrixClient for MatrixSdkClient {
 
         let mut events = Vec::new();
         for timeline_event in relations.chunk {
-            if let Some((msg, _)) = parse_fetched_timeline_event(&room, timeline_event).await {
+            if let Some((ParsedTimelineItem::Message(mut msg, _), had_bundled)) =
+                parse_fetched_timeline_item(&room, timeline_event).await
+            {
+                if !had_bundled && !msg.is_undecryptable() {
+                    if let Some(new_body) =
+                        fetch_latest_replacement_body(&room, &msg.event_id, &msg.sender_mxid).await
+                    {
+                        msg.body = new_body;
+                    }
+                }
                 events.push(msg);
             }
         }

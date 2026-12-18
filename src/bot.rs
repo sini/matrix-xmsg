@@ -261,6 +261,8 @@ pub fn is_approval_delivery(delivery_text: &str, _rendered_text: &str) -> bool {
     false
 }
 
+const CONTROLS_FOOTER_LINE: &str = "Controls: ✅ accept · 🔍 deeper · !deeper";
+
 /// Renders an expert reply. If the reply is JSON `{"silent": true}`, returns `None`
 /// indicating the expert declined silently. If the reply is JSON carrying `confidence` (0..1),
 /// `gaps[]` or `tier: 1|expert`, renders the answer, confidence line, and controls hint line.
@@ -268,6 +270,13 @@ pub fn is_approval_delivery(delivery_text: &str, _rendered_text: &str) -> bool {
 /// Plain-text replies with no JSON render exactly as pre-M5.
 /// Returns Option<(rendered_text, is_escalate)>.
 pub fn format_expert_reply(reply_text: &str) -> Option<(String, bool)> {
+    format_expert_reply_with_controls(reply_text, true)
+}
+
+fn format_expert_reply_with_controls(
+    reply_text: &str,
+    include_controls: bool,
+) -> Option<(String, bool)> {
     let trimmed = reply_text.trim();
 
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -334,7 +343,10 @@ pub fn format_expert_reply(reply_text: &str) -> Option<(String, bool)> {
                     rendered.push_str(&meta_parts.join(" · "));
                 }
 
-                rendered.push_str("\nControls: ✅ accept · 🔍 deeper · !deeper");
+                if include_controls {
+                    rendered.push('\n');
+                    rendered.push_str(CONTROLS_FOOTER_LINE);
+                }
 
                 return Some((rendered, is_escalate));
             }
@@ -538,7 +550,14 @@ pub async fn handle_incoming_event_with_guard(
             };
 
             // M10 Rule 2: Original event must NOT have mentioned the bot
-            let orig_mentioned = is_bot_mentioned(&orig.body, None, None, &config.bot_mxid);
+            let orig_body_for_mention_check = matrix
+                .fetch_original_event_body(&event.room_id, orig_event_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| orig.body.clone());
+            let orig_mentioned =
+                is_bot_mentioned(&orig_body_for_mention_check, None, None, &config.bot_mxid);
             if orig_mentioned {
                 return Ok(BotOutcome::IgnoredEdit);
             }
@@ -2169,7 +2188,8 @@ async fn handle_edit_request<I: SvcInbox + ?Sized>(
     }
 
     // §5.4: Verify unencrypted sender == bot_mxid even when the bot's own event is undecryptable.
-    if let Some(ev) = matrix.fetch_event(&rec.room_id, &rec.event_id).await? {
+    let original_event = matrix.fetch_event(&rec.room_id, &rec.event_id).await?;
+    if let Some(ref ev) = original_event {
         if ev.sender_mxid != config.bot_mxid {
             let reply_json = serde_json::json!({
                 "error": format!(
@@ -2206,25 +2226,38 @@ async fn handle_edit_request<I: SvcInbox + ?Sized>(
         return Ok(BotOutcome::EditRefused);
     }
 
-    let rendered_new_body = match format_expert_reply(raw_json_text) {
-        Some((rendered, _)) => rendered,
-        None => {
-            let reply_json = serde_json::json!({
-                "error": "edit request cannot be silent"
-            })
-            .to_string();
-            match xmsg.reply_message(&delivery.message_id, &reply_json).await {
-                Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
-                Err(_) => {}
+    let original_had_controls = original_event
+        .as_ref()
+        .is_some_and(|ev| ev.body.contains(CONTROLS_FOOTER_LINE));
+    let rendered_new_body =
+        match format_expert_reply_with_controls(raw_json_text, original_had_controls) {
+            Some((rendered, _)) => rendered,
+            None => {
+                let reply_json = serde_json::json!({
+                    "error": "edit request cannot be silent"
+                })
+                .to_string();
+                match xmsg.reply_message(&delivery.message_id, &reply_json).await {
+                    Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
+                    Err(_) => {}
+                }
+                inbox.ack(&delivery.message_id).await?;
+                return Ok(BotOutcome::EditRefused);
             }
-            inbox.ack(&delivery.message_id).await?;
-            return Ok(BotOutcome::EditRefused);
-        }
-    };
+        };
 
-    matrix
+    let replacement_event_id = matrix
         .edit_notice(&rec.room_id, &rec.event_id, &rendered_new_body)
         .await?;
+    let reply_json = serde_json::json!({
+        "edited": target_id,
+        "event_id": replacement_event_id,
+    })
+    .to_string();
+    match xmsg.reply_message(&delivery.message_id, &reply_json).await {
+        Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
+        Err(_) => {}
+    }
     inbox.ack(&delivery.message_id).await?;
     Ok(BotOutcome::Edited)
 }
