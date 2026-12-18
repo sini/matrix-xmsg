@@ -1066,6 +1066,178 @@ async fn oracle_3c_edited_events_render_latest_body_in_context_and_resync() {
     );
 }
 
+#[tokio::test]
+async fn oracle_3d_open_thread_root_can_be_edited_and_redacted_by_author_only() {
+    let server = MockServer::start().await;
+    setup_homeserver_with_rooms(&server).await;
+
+    let config = test_config(&server.uri(), PathBuf::from(":memory:"));
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = RecordingXmsgClient::default();
+    let mut inbox = RecordingInbox::default();
+    let sdk = synced_sdk_client(&config).await;
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/send/m\.room\.message/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$root_o3d"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/redact/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$redact_o3d"
+        })))
+        .mount(&server)
+        .await;
+
+    let open_req = SvcDelivery {
+        message_id: "01OPEN_O3D".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "open_thread": {
+                "room": "!public:example.org",
+                "text": "Opening post"
+            }
+        })
+        .to_string(),
+        envelope: String::new(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    let out_open =
+        handle_inbox_delivery_with_xmsg(&open_req, &config, &sdk, &store, &xmsg, &mut inbox, 1000)
+            .await
+            .unwrap();
+    assert_eq!(out_open, BotOutcome::OpenThreadSuccess);
+
+    // Another author is refused for both edit and redact.
+    let other_origin = json!({
+        "service": "claude",
+        "agent": "other-id@sini.cortex",
+        "node": "sini.cortex"
+    });
+    let other_edit = SvcDelivery {
+        message_id: "01EDIT_OTHER_O3D".to_string(),
+        from_name: "claude · other-id@sini.cortex".to_string(),
+        text: json!({ "edit": "01OPEN_O3D", "answer": "Hijacked" }).to_string(),
+        envelope: String::new(),
+        origin: Some(other_origin.clone()),
+        in_reply_to: None,
+    };
+    assert_eq!(
+        handle_inbox_delivery_with_xmsg(
+            &other_edit,
+            &config,
+            &sdk,
+            &store,
+            &xmsg,
+            &mut inbox,
+            1005
+        )
+        .await
+        .unwrap(),
+        BotOutcome::EditRefused
+    );
+
+    let other_redact = SvcDelivery {
+        message_id: "01REDACT_OTHER_O3D".to_string(),
+        from_name: "claude · other-id@sini.cortex".to_string(),
+        text: json!({ "redact": "01OPEN_O3D" }).to_string(),
+        envelope: String::new(),
+        origin: Some(other_origin),
+        in_reply_to: None,
+    };
+    assert_eq!(
+        handle_inbox_delivery_with_xmsg(
+            &other_redact,
+            &config,
+            &sdk,
+            &store,
+            &xmsg,
+            &mut inbox,
+            1006
+        )
+        .await
+        .unwrap(),
+        BotOutcome::RedactRefused
+    );
+
+    // Original author can edit and redact the open_thread root by request ID.
+    let author_edit = SvcDelivery {
+        message_id: "01EDIT_AUTH_O3D".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({ "edit": "01OPEN_O3D", "answer": "Updated opening post" }).to_string(),
+        envelope: String::new(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    assert_eq!(
+        handle_inbox_delivery_with_xmsg(
+            &author_edit,
+            &config,
+            &sdk,
+            &store,
+            &xmsg,
+            &mut inbox,
+            1010
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Edited
+    );
+    let edit_receipt: Value =
+        serde_json::from_str(&xmsg.replies.lock().unwrap().last().unwrap().1).unwrap();
+    assert_eq!(edit_receipt["edited"], "01OPEN_O3D");
+    assert_eq!(edit_receipt["event_id"], "$root_o3d");
+
+    let author_redact = SvcDelivery {
+        message_id: "01REDACT_AUTH_O3D".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({ "redact": "01OPEN_O3D", "reason": "cleanup" }).to_string(),
+        envelope: String::new(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    assert_eq!(
+        handle_inbox_delivery_with_xmsg(
+            &author_redact,
+            &config,
+            &sdk,
+            &store,
+            &xmsg,
+            &mut inbox,
+            1020
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Redacted
+    );
+
+    let reqs = server.received_requests().await.unwrap();
+    let msg_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path().contains("/send/m.room.message/"))
+        .collect();
+    assert_eq!(msg_reqs.len(), 2);
+    let edit_body: Value = serde_json::from_slice(&msg_reqs[1].body).unwrap();
+    assert_eq!(edit_body["m.relates_to"]["rel_type"], "m.replace");
+    assert_eq!(edit_body["m.relates_to"]["event_id"], "$root_o3d");
+    assert_eq!(edit_body["m.new_content"]["body"], "Updated opening post");
+
+    let redact_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path().contains("/redact/"))
+        .collect();
+    assert_eq!(redact_reqs.len(), 1);
+}
+
 // =============================================================================
 // Oracle 4: An unknown ID is refused with an error reply, and the homeserver
 // sees no request.

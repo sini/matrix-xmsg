@@ -1873,6 +1873,15 @@ async fn handle_open_thread<I: SvcInbox + ?Sized>(
     store.record_forwarded_message(&forward_rec)?;
     let open_session = origin_author_key(delivery);
     store.set_forward_session(&delivery.message_id, open_session.as_deref())?;
+    let _ = store.record_bot_reply_event(&BotReplyEventRecord {
+        reply_message_id: delivery.message_id.clone(),
+        room_id: room.clone(),
+        event_id: root_event_id.clone(),
+        thread_root_id: root_event_id.clone(),
+        author_principal: open_session.unwrap_or_default(),
+        answered_mxid: String::new(),
+        created_at: now_secs,
+    });
 
     // 6. Reply with root and permalink
     let permalink = format!("https://matrix.to/#/{room}/{root_event_id}");
