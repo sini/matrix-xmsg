@@ -34,6 +34,7 @@ Inbound messages from the bot arrive with a structured envelope:
 Reply to inbound messages using the xmsg `reply` tool directed to the message ID:
 
 - **Posting:** Every reply arriving in the bot's service inbox is posted to the Matrix thread. Replies can be sent at any time, and sending multiple sequential replies is supported.
+- **Voice:** Replies post as the bot (`@genie`), not as the owner. Write them in the bot's own voice: capitalised sentences, full punctuation, no emoji. Never apply the owner's writing-tone skill to a reply, even in a support room; that skill is for text published in the owner's name.
 - **Mentions:** Address or credit a person with a matrix.to mention, `[name](https://matrix.to/#/<sender mxid>)`, built from the envelope's sender mxid (`sender_id`). Never use a bare name. Mention only the people a reply is for, never the whole thread.
 - **Attribution:** A PR body may credit a reporter by handle. Code, code comments and commit messages carry no handle; write `"reported in Matrix"`.
 - **Trust promotion (`!trust`):** An authenticated trusted sender posting `!trust` in a thread promotes the thread's trust tier (even if the thread has no recorded asker or bot message yet). The bot reacts 🔒 and forwards the control payload carrying the sender's injective `sender_id`.
