@@ -133,11 +133,16 @@ fn test_config() -> Config {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Oracle 1: A local open_thread posts once with the prefix and replies with the root.
+// Oracle 1: A local open_thread posts the supplied text once and replies with the root.
 // Mutant: skip the origin check => a fed request posts => RED.
 // -------------------------------------------------------------------------------------------------
 #[tokio::test]
 async fn oracle_1_local_open_thread_posts_and_replies_root() {
+    check_open_thread("What are the common failure modes of Nix flake checks?").await;
+    check_open_thread("On behalf of @alice: First line\n  Second line  ").await;
+}
+
+async fn check_open_thread(text: &str) {
     let config = test_config();
     let matrix = MockMatrixClient::default();
     let store = Store::new_in_memory().unwrap();
@@ -152,7 +157,7 @@ async fn oracle_1_local_open_thread_posts_and_replies_root() {
         text: json!({
             "open_thread": {
                 "room": "!support:example.org",
-                "text": "What are the common failure modes of Nix flake checks?"
+                "text": text
             }
         })
         .to_string(),
@@ -178,16 +183,13 @@ async fn oracle_1_local_open_thread_posts_and_replies_root() {
 
     assert_eq!(outcome_local, BotOutcome::OpenThreadSuccess);
 
-    // Verify matrix notice posted once with prefix
+    // Verify matrix notice posted once
     {
         let notices = matrix.sent_notices.lock().unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].room_id, "!support:example.org");
         assert_eq!(notices[0].thread_root_id, None);
-        assert_eq!(
-            notices[0].body,
-            "On behalf of @owner: What are the common failure modes of Nix flake checks?"
-        );
+        assert_eq!(notices[0].body, text);
     }
 
     // Verify xmsg reply sent to request message with root and permalink

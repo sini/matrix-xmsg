@@ -1837,18 +1837,8 @@ async fn handle_open_thread<I: SvcInbox + ?Sized>(
         text
     };
 
-    let localpart = config
-        .owner_mxid
-        .strip_prefix('@')
-        .unwrap_or(&config.owner_mxid)
-        .split(':')
-        .next()
-        .unwrap_or(&config.owner_mxid);
-
-    let opening_body = format!("On behalf of @{localpart}: {capped_text}");
-
     // 4. Post top-level message to Matrix room
-    let root_event_id = matrix.send_notice(&room, None, &opening_body, None).await?;
+    let root_event_id = matrix.send_notice(&room, None, capped_text, None).await?;
 
     // 5. Record bot message and bind solicited thread
     store.record_bot_message(&root_event_id, &root_event_id, now_secs)?;

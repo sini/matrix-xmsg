@@ -65,7 +65,7 @@ Senders on the bot's own node can solicit Matrix threads: the bot accepts a requ
 - **Request:** Send an xmsg message to the service `matrix-xmsg` (a bare name; add `@<node>` if more than one is in view):
   `{"open_thread": {"room": "<room id>", "text": "<question>"}}`
 - **Room allowlist:** `<room id>` must exist in the bot's configured `rooms`.
-- **Opening post:** The bot posts top-level in the room: `On behalf of @<localpart>: <text>`.
+- **Opening post:** The bot posts `text` verbatim as a top-level message, subject to `size_cap_bytes`. If you want “On behalf of …” to appear, write it in `text`.
 - **Response:** The bot replies to your request with:
   `{"root": "<root_event_id>", "permalink": "https://matrix.to/#/<room_id>/<root_event_id>"}`.
 - **Thread routing:** Subsequent lines in the thread arrive as replies to your initial request, pre-filtered through the guard service (`genie-guard`, or the `guard_ref` the bot is configured with); rewritten lines carry `"rewritten": true`.
