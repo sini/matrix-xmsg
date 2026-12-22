@@ -1146,6 +1146,102 @@ async fn crash_between_send_and_record_event_relayed_delivers_once_on_restart() 
     assert_eq!(xmsg.delivered.lock().unwrap().len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn no_listener_reacts_once_without_message_and_delivers_on_retry() {
+    use matrix_xmsg::bot::run_forward_retry_worker;
+    use std::sync::Arc;
+
+    let cfg = Arc::new(config());
+    let store = Arc::new(Store::new_in_memory().unwrap());
+    let matrix = Arc::new(MockMatrixClient::default());
+    let xmsg = Arc::new(TransientExpertXmsg::new_refusing("no_listener"));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let worker = tokio::spawn(run_forward_retry_worker(
+        cfg.clone(),
+        matrix.clone(),
+        xmsg.clone(),
+        store.clone(),
+        shutdown_rx,
+    ));
+
+    let ev = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_no_listener".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie hello".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS,
+        thread_root_id: Some("$root_no_listener".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let outcome = handle_incoming_event_with_guard(
+        &ev,
+        &[],
+        &cfg,
+        matrix.as_ref(),
+        xmsg.as_ref(),
+        &MockGuardClient::new(),
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Pending);
+
+    // Exactly one ⏳ reaction, no text message/notice, no DM.
+    {
+        let reactions = matrix.sent_reactions.lock().unwrap();
+        assert_eq!(reactions.len(), 1, "expected exactly one ⏳ reaction");
+        assert_eq!(reactions[0].event_id, "$ev_no_listener");
+        assert_eq!(reactions[0].key, "⏳");
+    }
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+    assert!(matrix.sent_dms.lock().unwrap().is_empty());
+
+    // Retries still refusing `no_listener` must NOT duplicate the ⏳ reaction.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(xmsg.attempts_for("claude") >= 2);
+    assert_eq!(
+        matrix
+            .sent_reactions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.key == "⏳")
+            .count(),
+        1,
+        "retry loop must not duplicate the ⏳ reaction"
+    );
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+
+    // Listener returns: retry delivers, redacts ⏳, and posts 👀 ack.
+    xmsg.register_expert();
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(xmsg.delivered_for("claude").len(), 1);
+    assert_eq!(
+        matrix.redacted_events.lock().unwrap().len(),
+        1,
+        "⏳ reaction must be redacted on delivery"
+    );
+    assert!(
+        matrix
+            .sent_reactions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.key == "👀"),
+        "expected 👀 ack reaction after retry delivery"
+    );
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+
+    let _ = shutdown_tx.send(());
+    let _ = worker.await;
+}
+
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;

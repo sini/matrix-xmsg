@@ -234,7 +234,8 @@ impl Store {
                 first_attempt_at INTEGER NOT NULL,
                 last_attempt_at INTEGER NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 1,
-                notice_sent INTEGER NOT NULL DEFAULT 0
+                notice_sent INTEGER NOT NULL DEFAULT 0,
+                no_listener_reaction_id TEXT
             );",
         )
         .map_err(|e| AppError::Store(format!("Failed to initialize SQLite schema: {e}")))?;
@@ -242,6 +243,10 @@ impl Store {
         // Migrations for pre-existing databases
         let _ = conn.execute("ALTER TABLE thread_cursors ADD COLUMN session_id TEXT;", []);
         let _ = conn.execute("ALTER TABLE thread_cursors ADD COLUMN target_ref TEXT;", []);
+        let _ = conn.execute(
+            "ALTER TABLE forward_retries ADD COLUMN no_listener_reaction_id TEXT;",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE forwarded_messages ADD COLUMN session_id TEXT;",
             [],
@@ -1476,7 +1481,8 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT event_id, room_id, thread_root_id, sender_mxid, payload_json,
-                        first_attempt_at, last_attempt_at, attempts, notice_sent
+                        first_attempt_at, last_attempt_at, attempts, notice_sent,
+                        no_listener_reaction_id
                  FROM forward_retries WHERE event_id = ?1",
             )
             .map_err(|e| AppError::Store(e.to_string()))?;
@@ -1500,6 +1506,7 @@ impl Store {
                 last_attempt_at: row.get(6).map_err(|e| AppError::Store(e.to_string()))?,
                 attempts: attempts.max(0) as usize,
                 notice_sent: notice_sent != 0,
+                no_listener_reaction_id: row.get(9).map_err(|e| AppError::Store(e.to_string()))?,
             }))
         } else {
             Ok(None)
@@ -1540,12 +1547,27 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_forward_retry_no_listener_reaction(
+        &self,
+        event_id: &str,
+        reaction_id: &str,
+    ) -> Result<(), AppError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE forward_retries SET no_listener_reaction_id = ?1 WHERE event_id = ?2",
+            params![reaction_id, event_id],
+        )
+        .map_err(|e| AppError::Store(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn list_pending_forward_retries(&self) -> Result<Vec<ForwardRetryRecord>, AppError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
                 "SELECT event_id, room_id, thread_root_id, sender_mxid, payload_json,
-                        first_attempt_at, last_attempt_at, attempts, notice_sent
+                        first_attempt_at, last_attempt_at, attempts, notice_sent,
+                        no_listener_reaction_id
                  FROM forward_retries
                  WHERE notice_sent = 0
                  ORDER BY first_attempt_at ASC, event_id ASC",
@@ -1570,6 +1592,7 @@ impl Store {
                 last_attempt_at: row.get(6).map_err(|e| AppError::Store(e.to_string()))?,
                 attempts: attempts.max(0) as usize,
                 notice_sent: notice_sent != 0,
+                no_listener_reaction_id: row.get(9).map_err(|e| AppError::Store(e.to_string()))?,
             });
         }
         Ok(results)
@@ -1605,6 +1628,7 @@ pub struct ForwardRetryRecord {
     pub last_attempt_at: i64,
     pub attempts: usize,
     pub notice_sent: bool,
+    pub no_listener_reaction_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

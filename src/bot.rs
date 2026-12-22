@@ -15,7 +15,7 @@ use crate::xmsg::{
     GuardReviewScope, ReplyOutcome, SvcDelivery, SvcInbox, XmsgClient,
 };
 
-/// The total retry window (in seconds) for transient expert forward refusals (`not_found`, `unavailable`).
+/// The total retry window (in seconds) for transient expert forward refusals (`not_found`, `no_listener`, `unavailable`).
 pub const FORWARD_RETRY_WINDOW_SECS: i64 = 600;
 
 /// Initial backoff (in seconds) between transient expert forward retry attempts.
@@ -44,7 +44,7 @@ enum ForwardFailureKind {
 fn classify_forward_error(err: &AppError) -> Option<ForwardFailureKind> {
     match err {
         AppError::XmsgTransport(::xmsg::client::ClientError::Refused { code }) => {
-            if code == "not_found" || code == "unavailable" {
+            if code == "not_found" || code == "no_listener" || code == "unavailable" {
                 Some(ForwardFailureKind::Transient)
             } else {
                 Some(ForwardFailureKind::Permanent)
@@ -1437,6 +1437,44 @@ async fn complete_expert_forward(
     Ok(())
 }
 
+fn is_no_listener_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::XmsgTransport(::xmsg::client::ClientError::Refused { code })
+            if code == "no_listener"
+    )
+}
+
+async fn react_no_listener_once(
+    matrix: &dyn MatrixClient,
+    store: &Store,
+    payload: &PendingForwardPayload,
+) -> Result<(), AppError> {
+    if store
+        .get_forward_retry(&payload.claim_id)?
+        .and_then(|r| r.no_listener_reaction_id)
+        .is_some()
+    {
+        return Ok(());
+    }
+    match matrix
+        .send_reaction(&payload.room_id, &payload.reaction_target_id, "⏳")
+        .await
+    {
+        Ok(rid) => {
+            store.set_forward_retry_no_listener_reaction(&payload.claim_id, &rid)?;
+        }
+        Err(e) => {
+            tracing::warn!(
+                event_id = %payload.claim_id,
+                room_id = %payload.room_id,
+                "Failed to send no_listener ⏳ reaction: {e}"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn handle_forward_send_error(
     err: AppError,
     pending_payload: &PendingForwardPayload,
@@ -1454,6 +1492,9 @@ async fn handle_forward_send_error(
                 "Transient expert forward refusal ({err}); queueing non-blocking retry"
             );
             store.record_forward_retry_pending(pending_payload, now_secs, 1)?;
+            if is_no_listener_error(&err) {
+                react_no_listener_once(matrix, store, pending_payload).await?;
+            }
             Ok(BotOutcome::Pending)
         }
         Some(ForwardFailureKind::Permanent) => {
@@ -1572,6 +1613,11 @@ async fn sweep_due_forward_retries_with_clocks(
 
         match send_res {
             Ok(send_resp) => {
+                if let Some(ref rid) = row.no_listener_reaction_id {
+                    let _ = matrix
+                        .redact_event(&row.payload.room_id, rid, Some("expert listener returned"))
+                        .await;
+                }
                 store.record_event_relayed(&row.payload.claim_id, row_now_secs)?;
                 complete_expert_forward(
                     &row.payload,
@@ -1619,6 +1665,9 @@ async fn sweep_due_forward_retries_with_clocks(
                     }
                 } else {
                     store.record_forward_retry_pending(&row.payload, row_now_secs, new_attempts)?;
+                    if is_no_listener_error(&err) {
+                        react_no_listener_once(matrix, store, &row.payload).await?;
+                    }
                 }
             }
         }
