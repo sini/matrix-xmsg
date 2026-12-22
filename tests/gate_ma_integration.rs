@@ -768,9 +768,9 @@ async fn oracle_3_m16_rebootstraps_on_a_new_resolved_id() {
     config.screen_mentions = false;
     let store = Store::new(&config.db_path).unwrap();
     let matrix = MockMatrixClient::default();
-    let registration = register_svc(transport_fixture::options(
-        &config.xmsg_register_socket(),
-        "matrix-xmsg",
+    let registration = register_svc(matrix_xmsg::xmsg::client_options(
+        &config,
+        &config.service_name,
     ))
     .await
     .expect("register");
@@ -1115,9 +1115,6 @@ mod child {
         }
     }
 }
-
-#[path = "common/transport.rs"]
-mod transport_fixture;
 
 #[path = "common/binary.rs"]
 mod binary_provenance;
