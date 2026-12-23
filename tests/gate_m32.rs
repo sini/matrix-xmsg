@@ -117,6 +117,7 @@ fn test_config() -> Config {
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
         reply_controls: true,
+        forward_retry_window_secs: 86_400,
         history_n: 10,
         history_byte_cap: 12 * 1024,
         resync_byte_cap: 65536,

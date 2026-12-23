@@ -15,8 +15,8 @@ use crate::xmsg::{
     GuardReviewScope, ReplyOutcome, SvcDelivery, SvcInbox, XmsgClient,
 };
 
-/// The total retry window (in seconds) for transient expert forward refusals (`not_found`, `no_listener`, `unavailable`).
-pub const FORWARD_RETRY_WINDOW_SECS: i64 = 600;
+/// The default total retry window (in seconds) for transient expert forward refusals (`not_found`, `no_listener`, `unavailable`).
+pub const FORWARD_RETRY_WINDOW_SECS: i64 = 86_400;
 
 /// Initial backoff (in seconds) between transient expert forward retry attempts.
 pub const FORWARD_RETRY_INITIAL_BACKOFF_SECS: i64 = 2;
@@ -1530,13 +1530,11 @@ async fn handle_forward_send_error(
     }
 }
 
-fn forward_retry_due_at(row: &ForwardRetryRecord) -> i64 {
+fn forward_retry_due_at(row: &ForwardRetryRecord, retry_window_secs: i64) -> i64 {
     if row.attempts == 0 {
         return row.first_attempt_at;
     }
-    let deadline = row
-        .first_attempt_at
-        .saturating_add(FORWARD_RETRY_WINDOW_SECS);
+    let deadline = row.first_attempt_at.saturating_add(retry_window_secs);
     let next_backoff = row
         .last_attempt_at
         .saturating_add(forward_retry_backoff_secs(row.attempts));
@@ -1590,7 +1588,8 @@ async fn sweep_due_forward_retries_with_clocks(
             default_now_secs
         };
 
-        let due_at = forward_retry_due_at(&row);
+        let retry_window_secs = config.forward_retry_window_secs.min(i64::MAX as u64) as i64;
+        let due_at = forward_retry_due_at(&row, retry_window_secs);
         if row_now_secs < due_at {
             continue;
         }
@@ -1605,9 +1604,7 @@ async fn sweep_due_forward_retries_with_clocks(
             attempt,
             "Retrying queued expert forward"
         );
-        let deadline = row
-            .first_attempt_at
-            .saturating_add(FORWARD_RETRY_WINDOW_SECS);
+        let deadline = row.first_attempt_at.saturating_add(retry_window_secs);
         let gate = store.forward_gate.read().await;
         let key = forward_key("forward", &row.payload.claim_id);
         let send_res = bounded_send("Forward to the expert", || {
@@ -1666,6 +1663,15 @@ async fn sweep_due_forward_retries_with_clocks(
                         "Queued expert forward exhausted or permanently refused ({err}); posting failure notice"
                     );
                     store.record_forward_retry_pending(&row.payload, row_now_secs, new_attempts)?;
+                    if let Some(ref rid) = row.no_listener_reaction_id {
+                        let _ = matrix
+                            .redact_event(
+                                &row.payload.room_id,
+                                rid,
+                                Some("expert forward exhausted"),
+                            )
+                            .await;
+                    }
                     if !store.has_forward_failure_notice_sent(&row.payload.claim_id)? {
                         store.mark_forward_failure_notice_sent(
                             &row.payload.claim_id,

@@ -131,6 +131,7 @@ fn test_config(homeserver_url: &str) -> Config {
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
         reply_controls: true,
+        forward_retry_window_secs: 86_400,
         rate_limit_count: 5,
         rate_limit_window_secs: 60,
         size_cap_bytes: 2048,

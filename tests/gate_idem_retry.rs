@@ -67,6 +67,7 @@ fn config() -> Config {
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
         reply_controls: true,
+        forward_retry_window_secs: 86_400,
         db_path: PathBuf::from(":memory:"),
     }
 }
@@ -782,7 +783,9 @@ async fn expert_absent_past_window_posts_one_notice_and_permanent_refusal_does_n
     use matrix_xmsg::bot::{run_forward_retry_worker, FORWARD_FAILURE_NOTICE};
     use std::sync::Arc;
 
-    let cfg = Arc::new(config());
+    let mut cfg = config();
+    cfg.forward_retry_window_secs = 600;
+    let cfg = Arc::new(cfg);
     let store = Arc::new(Store::new_in_memory().unwrap());
     let matrix = Arc::new(MockMatrixClient::default());
     let xmsg = Arc::new(TransientExpertXmsg::new_refusing("unavailable"));
@@ -971,7 +974,9 @@ async fn redelivered_event_after_give_up_posts_no_second_notice() {
     assert_eq!(xmsg.attempts_for("claude"), 1);
 
     // Drive past the 600s retry window so the retry gives up and posts the single notice.
-    sweep_due_forward_retries(&cfg, &matrix, &xmsg, &store, now_secs + 600)
+    let mut short_cfg = cfg.clone();
+    short_cfg.forward_retry_window_secs = 600;
+    sweep_due_forward_retries(&short_cfg, &matrix, &xmsg, &store, now_secs + 600)
         .await
         .unwrap();
     assert_eq!(matrix.sent_notices.lock().unwrap().len(), 1);
@@ -1345,6 +1350,139 @@ async fn not_found_after_guard_reject_retries_and_delivers_once_when_label_retur
 
     let _ = shutdown_tx.send(());
     let _ = worker.await;
+}
+
+#[tokio::test]
+async fn retry_survives_past_ten_minutes_and_delivers_once_under_24h_window() {
+    use matrix_xmsg::bot::sweep_due_forward_retries;
+
+    let cfg = config();
+    assert_eq!(cfg.forward_retry_window_secs, 86_400);
+    let store = Store::new_in_memory().unwrap();
+    let matrix = MockMatrixClient::default();
+    let xmsg = TransientExpertXmsg::new_refusing("no_listener");
+    let now_secs = EVENT_MS / 1000;
+
+    let ev = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_24h_window".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie long outage".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS,
+        thread_root_id: Some("$root_24h_window".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let outcome = handle_incoming_event_with_guard(
+        &ev,
+        &[],
+        &cfg,
+        &matrix,
+        &xmsg,
+        &MockGuardClient::new(),
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Pending);
+    assert_eq!(
+        matrix
+            .sent_reactions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.key == "⏳")
+            .count(),
+        1
+    );
+
+    // Past 10 minutes (700s): still retrying, not exhausted, ⏳ still unredacted.
+    sweep_due_forward_retries(&cfg, &matrix, &xmsg, &store, now_secs + 700)
+        .await
+        .unwrap();
+    assert_eq!(xmsg.attempts_for("claude"), 2);
+    assert_eq!(xmsg.delivered_for("claude").len(), 0);
+    assert!(matrix.redacted_events.lock().unwrap().is_empty());
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+    assert!(matrix.sent_dms.lock().unwrap().is_empty());
+
+    // Label returns after 13+ minutes (800s): delivered exactly once, ⏳ redacted, 👀 posted.
+    xmsg.register_expert();
+    sweep_due_forward_retries(&cfg, &matrix, &xmsg, &store, now_secs + 800)
+        .await
+        .unwrap();
+    assert_eq!(xmsg.delivered_for("claude").len(), 1);
+    assert_eq!(matrix.redacted_events.lock().unwrap().len(), 1);
+    assert!(matrix
+        .sent_reactions
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.event_id == "$ev_24h_window" && r.key == "👀"));
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+    assert!(matrix.sent_dms.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn exhaustion_sends_owner_dm_even_when_room_notice_errors() {
+    use matrix_xmsg::bot::sweep_due_forward_retries;
+    use std::sync::atomic::Ordering;
+
+    let cfg = config();
+    let store = Store::new_in_memory().unwrap();
+    let matrix = MockMatrixClient::default();
+    matrix.fail_send_notice.store(true, Ordering::SeqCst);
+    let xmsg = TransientExpertXmsg::new_refusing("not_found");
+    let now_secs = EVENT_MS / 1000;
+
+    let ev = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_exhaust_dm".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie exhaust".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS,
+        thread_root_id: Some("$root_exhaust_dm".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let outcome = handle_incoming_event_with_guard(
+        &ev,
+        &[],
+        &cfg,
+        &matrix,
+        &xmsg,
+        &MockGuardClient::new(),
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Pending);
+
+    // Exhaust at the 24h window: send_notice errors, yet owner DM is still delivered.
+    sweep_due_forward_retries(
+        &cfg,
+        &matrix,
+        &xmsg,
+        &store,
+        now_secs + cfg.forward_retry_window_secs as i64,
+    )
+    .await
+    .unwrap();
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+    let dms = matrix.sent_dms.lock().unwrap();
+    assert_eq!(dms.len(), 1);
+    assert_eq!(dms[0].user_id, "@owner:example.org");
+    assert!(dms[0]
+        .body
+        .contains("Expert forward failed after 2 attempt(s)"));
 }
 
 #[path = "common/replies.rs"]

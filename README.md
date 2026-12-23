@@ -220,6 +220,7 @@ answer_timeout_secs = 600
 session_live_secs = 3600
 resync_byte_cap = 65536
 reply_controls = true # append "Controls: ✅ accept · 🔍 deeper · !deeper" to expert replies (set false to omit)
+forward_retry_window_secs = 86400 # retry transient forward refusals (not_found, no_listener, unavailable) up to 24h with capped 60s backoff before exhaustion notice/DM
 db_path = "/var/lib/matrix-xmsg/matrix-xmsg.db"
 ```
 

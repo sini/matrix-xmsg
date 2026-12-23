@@ -81,6 +81,7 @@ fn test_config() -> Config {
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
         reply_controls: true,
+        forward_retry_window_secs: 86_400,
         db_path: PathBuf::from(":memory:"),
     }
 }

@@ -909,6 +909,7 @@ fn make_config(homeserver_url: &str, state_dir: &std::path::Path) -> Config {
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 1,
         reply_controls: true,
+        forward_retry_window_secs: 86_400,
         history_n: 30,
         history_byte_cap: 12288,
         resync_byte_cap: 65536,

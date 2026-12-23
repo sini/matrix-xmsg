@@ -210,6 +210,10 @@ fn default_reply_controls() -> bool {
     true
 }
 
+fn default_forward_retry_window_secs() -> u64 {
+    86_400
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Admission {
@@ -383,6 +387,9 @@ pub struct Config {
 
     #[serde(default = "default_reply_controls")]
     pub reply_controls: bool,
+
+    #[serde(default = "default_forward_retry_window_secs")]
+    pub forward_retry_window_secs: u64,
 }
 
 impl Config {
@@ -998,9 +1005,13 @@ guard_ref = "genie-guard"
 "#;
         let default_cfg: Config = toml::from_str(base).unwrap();
         assert!(default_cfg.reply_controls);
+        assert_eq!(default_cfg.forward_retry_window_secs, 86_400);
 
-        let disabled_cfg: Config =
-            toml::from_str(&format!("{base}reply_controls = false\n")).unwrap();
+        let disabled_cfg: Config = toml::from_str(&format!(
+            "{base}reply_controls = false\nforward_retry_window_secs = 3600\n"
+        ))
+        .unwrap();
         assert!(!disabled_cfg.reply_controls);
+        assert_eq!(disabled_cfg.forward_retry_window_secs, 3600);
     }
 }

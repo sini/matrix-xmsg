@@ -287,6 +287,15 @@
         '';
       };
 
+      forwardRetryWindowSecs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 86400;
+        description = ''
+          Maximum seconds to keep retrying a transiently refused expert forward (such as
+          `not_found`, `no_listener`, or `unavailable`) before posting an exhaustion notice.
+        '';
+      };
+
       guardReviewScope = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -492,6 +501,7 @@
       inbox_retry_budget = cfg.inboxRetryBudget;
       undecryptable_wait_secs = cfg.undecryptableWaitSecs;
       reply_controls = cfg.replyControls;
+      forward_retry_window_secs = cfg.forwardRetryWindowSecs;
       db_path = toString cfg.dbPath;
     }
     // lib.optionalAttrs (effectiveStorePassphraseFile != null) {
