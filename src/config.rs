@@ -206,6 +206,10 @@ fn default_undecryptable_wait_secs() -> u64 {
     10
 }
 
+fn default_reply_controls() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Admission {
@@ -376,6 +380,9 @@ pub struct Config {
 
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+
+    #[serde(default = "default_reply_controls")]
+    pub reply_controls: bool,
 }
 
 impl Config {
@@ -976,5 +983,24 @@ mod tests {
         // 0400 succeeds
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(cfg.load_access_token().unwrap(), "syt_secret_token_123");
+    }
+
+    #[test]
+    fn test_reply_controls_default_and_override() {
+        let base = r#"
+homeserver_url = "https://matrix.example.org"
+bot_mxid = "@genie:example.org"
+access_token_file = "/tmp/tok"
+rooms = ["!r:example.org"]
+trusted_mxids = []
+owner_mxid = "@owner:example.org"
+guard_ref = "genie-guard"
+"#;
+        let default_cfg: Config = toml::from_str(base).unwrap();
+        assert!(default_cfg.reply_controls);
+
+        let disabled_cfg: Config =
+            toml::from_str(&format!("{base}reply_controls = false\n")).unwrap();
+        assert!(!disabled_cfg.reply_controls);
     }
 }

@@ -263,6 +263,7 @@ fn test_config(socket_dir: &Path) -> Config {
         store_passphrase_file: None,
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
+        reply_controls: true,
         db_path: PathBuf::from(":memory:"),
     }
 }

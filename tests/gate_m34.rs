@@ -45,6 +45,7 @@ fn base_config() -> Config {
         store_passphrase_file: None,
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
+        reply_controls: true,
         history_n: 30,
         history_byte_cap: 12 * 1024,
         resync_byte_cap: 65536,

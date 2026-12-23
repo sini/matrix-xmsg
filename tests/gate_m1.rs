@@ -103,6 +103,7 @@ fn test_config() -> Config {
         store_passphrase_file: None,
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
+        reply_controls: true,
         rate_limit_count: 3,
         rate_limit_window_secs: 60,
         size_cap_bytes: 200,

@@ -278,6 +278,15 @@
         '';
       };
 
+      replyControls = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Whether to append the `Controls: ✅ accept · 🔍 deeper · !deeper` footer line to
+          formatted expert replies (and preserve it when editing replies that had it).
+        '';
+      };
+
       guardReviewScope = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -482,6 +491,7 @@
       session_live_secs = cfg.sessionLiveSecs;
       inbox_retry_budget = cfg.inboxRetryBudget;
       undecryptable_wait_secs = cfg.undecryptableWaitSecs;
+      reply_controls = cfg.replyControls;
       db_path = toString cfg.dbPath;
     }
     // lib.optionalAttrs (effectiveStorePassphraseFile != null) {

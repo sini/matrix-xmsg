@@ -273,7 +273,7 @@ pub fn format_expert_reply(reply_text: &str) -> Option<(String, bool)> {
     format_expert_reply_with_controls(reply_text, true)
 }
 
-fn format_expert_reply_with_controls(
+pub fn format_expert_reply_with_controls(
     reply_text: &str,
     include_controls: bool,
 ) -> Option<(String, bool)> {
@@ -2228,22 +2228,24 @@ async fn handle_edit_request<I: SvcInbox + ?Sized>(
     let original_had_controls = original_event
         .as_ref()
         .is_some_and(|ev| ev.body.contains(CONTROLS_FOOTER_LINE));
-    let rendered_new_body =
-        match format_expert_reply_with_controls(raw_json_text, original_had_controls) {
-            Some((rendered, _)) => rendered,
-            None => {
-                let reply_json = serde_json::json!({
-                    "error": "edit request cannot be silent"
-                })
-                .to_string();
-                match xmsg.reply_message(&delivery.message_id, &reply_json).await {
-                    Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
-                    Err(_) => {}
-                }
-                inbox.ack(&delivery.message_id).await?;
-                return Ok(BotOutcome::EditRefused);
+    let rendered_new_body = match format_expert_reply_with_controls(
+        raw_json_text,
+        config.reply_controls && original_had_controls,
+    ) {
+        Some((rendered, _)) => rendered,
+        None => {
+            let reply_json = serde_json::json!({
+                "error": "edit request cannot be silent"
+            })
+            .to_string();
+            match xmsg.reply_message(&delivery.message_id, &reply_json).await {
+                Ok(ReplyOutcome::Pushed { .. } | ReplyOutcome::Stored { .. }) => {}
+                Err(_) => {}
             }
-        };
+            inbox.ack(&delivery.message_id).await?;
+            return Ok(BotOutcome::EditRefused);
+        }
+    };
 
     let replacement_event_id = matrix
         .edit_notice(&rec.room_id, &rec.event_id, &rendered_new_body)
@@ -3786,7 +3788,7 @@ pub async fn handle_inbox_delivery_with_guard<I: SvcInbox + ?Sized>(
             (delivery.text.clone(), false, false)
         };
 
-    match format_expert_reply(&text_to_format) {
+    match format_expert_reply_with_controls(&text_to_format, config.reply_controls) {
         None => {
             // Declined ({"silent": true})
             if forward.reply_count == 0 {

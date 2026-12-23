@@ -131,6 +131,7 @@ fn test_config(homeserver_url: &str, db_path: PathBuf) -> Config {
         store_passphrase_file: None,
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 10,
+        reply_controls: true,
         rate_limit_count: 10,
         rate_limit_window_secs: 60,
         size_cap_bytes: 2048,
@@ -2153,3 +2154,215 @@ async fn oracle_6d_requested_by_forwarded_to_different_agent_or_other_node_or_ed
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;
+
+#[tokio::test]
+async fn reply_controls_true_includes_controls_on_reply_and_edit() {
+    let server = MockServer::start().await;
+    setup_homeserver_with_rooms(&server).await;
+
+    let mut config = test_config(&server.uri(), PathBuf::from(":memory:"));
+    config.reply_controls = true;
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = RecordingXmsgClient::default();
+    let sdk = synced_sdk_client(&config).await;
+    let mut inbox = RecordingInbox::default();
+
+    record_forward(
+        &store,
+        "01FWD_RC_TRUE",
+        "!public:example.org",
+        "$ev_rc_true",
+    );
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/send/m\.room\.message/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$bot_rc_true"
+        })))
+        .mount(&server)
+        .await;
+
+    let reply = SvcDelivery {
+        message_id: "01REPLY_RC_TRUE".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "answer": "Answer with controls",
+            "tier": "expert",
+            "confidence": 0.90
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: Some("01FWD_RC_TRUE".to_string()),
+    };
+    let out =
+        handle_inbox_delivery_with_xmsg(&reply, &config, &sdk, &store, &xmsg, &mut inbox, 1000)
+            .await
+            .unwrap();
+    assert_eq!(out, BotOutcome::Replied);
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/event/\$bot_rc_true$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "m.room.message",
+            "event_id": "$bot_rc_true",
+            "sender": "@genie:example.org",
+            "room_id": "!public:example.org",
+            "origin_server_ts": 1000,
+            "content": {
+                "msgtype": "m.notice",
+                "body": "[expert review]\nAnswer with controls\n\nexpert review · confidence 0.90\nControls: ✅ accept · 🔍 deeper · !deeper"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let edit = SvcDelivery {
+        message_id: "01EDIT_RC_TRUE".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "edit": "01REPLY_RC_TRUE",
+            "answer": "Edited answer with controls",
+            "tier": "expert",
+            "confidence": 0.95
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    let out_edit =
+        handle_inbox_delivery_with_xmsg(&edit, &config, &sdk, &store, &xmsg, &mut inbox, 1010)
+            .await
+            .unwrap();
+    assert_eq!(out_edit, BotOutcome::Edited);
+
+    let reqs = server.received_requests().await.unwrap();
+    let msg_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path().contains("/send/m.room.message/"))
+        .collect();
+    assert_eq!(msg_reqs.len(), 2);
+
+    let reply_body: Value = serde_json::from_slice(&msg_reqs[0].body).unwrap();
+    assert!(reply_body["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+
+    let edit_body: Value = serde_json::from_slice(&msg_reqs[1].body).unwrap();
+    assert!(edit_body["m.new_content"]["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+}
+
+#[tokio::test]
+async fn reply_controls_false_omits_controls_on_reply_and_drops_on_edit() {
+    let server = MockServer::start().await;
+    setup_homeserver_with_rooms(&server).await;
+
+    let mut config = test_config(&server.uri(), PathBuf::from(":memory:"));
+    config.reply_controls = false;
+    let store = Store::new_in_memory().unwrap();
+    let xmsg = RecordingXmsgClient::default();
+    let sdk = synced_sdk_client(&config).await;
+    let mut inbox = RecordingInbox::default();
+
+    record_forward(
+        &store,
+        "01FWD_RC_FALSE",
+        "!public:example.org",
+        "$ev_rc_false",
+    );
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/send/m\.room\.message/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "event_id": "$bot_rc_false"
+        })))
+        .mount(&server)
+        .await;
+
+    let reply = SvcDelivery {
+        message_id: "01REPLY_RC_FALSE".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "answer": "Answer without controls",
+            "tier": "expert",
+            "confidence": 0.90
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: Some("01FWD_RC_FALSE".to_string()),
+    };
+    let out =
+        handle_inbox_delivery_with_xmsg(&reply, &config, &sdk, &store, &xmsg, &mut inbox, 1000)
+            .await
+            .unwrap();
+    assert_eq!(out, BotOutcome::Replied);
+
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/!public(%3A|:)example\.org/event/\$bot_rc_false$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "m.room.message",
+            "event_id": "$bot_rc_false",
+            "sender": "@genie:example.org",
+            "room_id": "!public:example.org",
+            "origin_server_ts": 1000,
+            "content": {
+                "msgtype": "m.notice",
+                "body": "[expert review]\nInitial expert answer\n\nexpert review · confidence 0.90\nControls: ✅ accept · 🔍 deeper · !deeper"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let edit = SvcDelivery {
+        message_id: "01EDIT_RC_FALSE".to_string(),
+        from_name: "claude · author-id-1@sini.cortex".to_string(),
+        text: json!({
+            "edit": "01REPLY_RC_FALSE",
+            "answer": "Edited answer without controls",
+            "tier": "expert",
+            "confidence": 0.95
+        })
+        .to_string(),
+        envelope: "".to_string(),
+        origin: Some(author_origin()),
+        in_reply_to: None,
+    };
+    let out_edit =
+        handle_inbox_delivery_with_xmsg(&edit, &config, &sdk, &store, &xmsg, &mut inbox, 1010)
+            .await
+            .unwrap();
+    assert_eq!(out_edit, BotOutcome::Edited);
+
+    let reqs = server.received_requests().await.unwrap();
+    let msg_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path().contains("/send/m.room.message/"))
+        .collect();
+    assert_eq!(msg_reqs.len(), 2);
+
+    let reply_body: Value = serde_json::from_slice(&msg_reqs[0].body).unwrap();
+    let reply_text = reply_body["body"].as_str().unwrap_or("");
+    assert!(reply_text.contains("Answer without controls"));
+    assert!(reply_text.contains("expert review · confidence 0.90"));
+    assert!(!reply_text.contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+
+    let edit_body: Value = serde_json::from_slice(&msg_reqs[1].body).unwrap();
+    let edit_text = edit_body["m.new_content"]["body"].as_str().unwrap_or("");
+    assert!(edit_text.contains("Edited answer without controls"));
+    assert!(edit_text.contains("expert review · confidence 0.95"));
+    assert!(!edit_text.contains("Controls: ✅ accept · 🔍 deeper · !deeper"));
+}

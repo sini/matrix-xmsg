@@ -219,6 +219,7 @@ size_cap_bytes = 4096
 answer_timeout_secs = 600
 session_live_secs = 3600
 resync_byte_cap = 65536
+reply_controls = true # append "Controls: ✅ accept · 🔍 deeper · !deeper" to expert replies (set false to omit)
 db_path = "/var/lib/matrix-xmsg/matrix-xmsg.db"
 ```
 

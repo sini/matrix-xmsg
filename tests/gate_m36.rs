@@ -908,6 +908,7 @@ fn make_config(homeserver_url: &str, state_dir: &std::path::Path) -> Config {
         store_passphrase_file: Some(state_dir.join("store-passphrase")),
         service_name: "matrix-xmsg".to_string(),
         undecryptable_wait_secs: 1,
+        reply_controls: true,
         history_n: 30,
         history_byte_cap: 12288,
         resync_byte_cap: 65536,
