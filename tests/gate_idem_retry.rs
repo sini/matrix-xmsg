@@ -1242,6 +1242,111 @@ async fn no_listener_reacts_once_without_message_and_delivers_on_retry() {
     let _ = worker.await;
 }
 
+#[tokio::test]
+async fn not_found_after_guard_reject_retries_and_delivers_once_when_label_returns() {
+    use matrix_xmsg::bot::run_forward_retry_worker;
+    use std::sync::Arc;
+
+    let mut cfg = config();
+    cfg.admission = Admission::Public;
+    cfg.screen_mentions = true;
+    let cfg = Arc::new(cfg);
+    let store = Arc::new(Store::new_in_memory().unwrap());
+    let matrix = Arc::new(MockMatrixClient::default());
+    let xmsg = Arc::new(TransientExpertXmsg::new_refusing("not_found"));
+    let guard = MockGuardClient::with_verdict("reject", "blocked in thread", "");
+    guard.add_verdict("allow", "", "@genie hello");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let worker = tokio::spawn(run_forward_retry_worker(
+        cfg.clone(),
+        matrix.clone(),
+        xmsg.clone(),
+        store.clone(),
+        shutdown_rx,
+    ));
+
+    // 1. Guard reject 1s earlier in the same thread.
+    let ev_rejected = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_guard_reject".to_string(),
+        sender_mxid: "@stranger:example.org".to_string(),
+        body: "@genie bad input".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS - 1000,
+        thread_root_id: None,
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let reject_out = handle_incoming_event_with_guard(
+        &ev_rejected,
+        &[],
+        &cfg,
+        matrix.as_ref(),
+        xmsg.as_ref(),
+        &guard,
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reject_out, BotOutcome::GuardRejected);
+
+    // 2. Next event in the same thread (from trusted user) is refused `not_found` while label is unheld.
+    let ev_queued = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_not_found_queued".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie hello".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS,
+        thread_root_id: Some("$ev_guard_reject".to_string()),
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let outcome = handle_incoming_event_with_guard(
+        &ev_queued,
+        &[],
+        &cfg,
+        matrix.as_ref(),
+        xmsg.as_ref(),
+        &guard,
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Pending);
+
+    // Retry worker attempts while label is still unheld.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(xmsg.attempts_for("claude") >= 2);
+    assert_eq!(xmsg.delivered_for("claude").len(), 0);
+
+    // Label returns: retry delivers exactly once within the bound, posts 👀, no failure notice/DM.
+    xmsg.register_expert();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(xmsg.delivered_for("claude").len(), 1);
+    assert!(
+        matrix
+            .sent_reactions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.event_id == "$ev_not_found_queued" && r.key == "👀"),
+        "expected 👀 ack reaction after retry delivery"
+    );
+    assert!(matrix.sent_notices.lock().unwrap().is_empty());
+    assert!(matrix.sent_dms.lock().unwrap().is_empty());
+
+    let _ = shutdown_tx.send(());
+    let _ = worker.await;
+}
+
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;

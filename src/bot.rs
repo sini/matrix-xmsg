@@ -1596,6 +1596,15 @@ async fn sweep_due_forward_retries_with_clocks(
         }
 
         processed += 1;
+        let attempt = row.attempts.saturating_add(1);
+        tracing::info!(
+            event_id = %row.payload.claim_id,
+            room_id = %row.payload.room_id,
+            thread_root_id = %row.payload.thread_root_id,
+            target = %row.payload.target_expert_ref,
+            attempt,
+            "Retrying queued expert forward"
+        );
         let deadline = row
             .first_attempt_at
             .saturating_add(FORWARD_RETRY_WINDOW_SECS);
@@ -1613,6 +1622,14 @@ async fn sweep_due_forward_retries_with_clocks(
 
         match send_res {
             Ok(send_resp) => {
+                tracing::info!(
+                    event_id = %row.payload.claim_id,
+                    room_id = %row.payload.room_id,
+                    thread_root_id = %row.payload.thread_root_id,
+                    message_id = %send_resp.message_id,
+                    attempt,
+                    "Queued expert forward delivered on retry"
+                );
                 if let Some(ref rid) = row.no_listener_reaction_id {
                     let _ = matrix
                         .redact_event(&row.payload.room_id, rid, Some("expert listener returned"))
@@ -1637,33 +1654,63 @@ async fn sweep_due_forward_retries_with_clocks(
             }
             Err(err) => {
                 drop(gate);
-                let new_attempts = row.attempts.saturating_add(1);
+                let new_attempts = attempt;
                 let kind = classify_forward_error(&err).unwrap_or(ForwardFailureKind::Permanent);
                 if kind == ForwardFailureKind::Permanent || row_now_secs >= deadline {
+                    tracing::warn!(
+                        event_id = %row.payload.claim_id,
+                        room_id = %row.payload.room_id,
+                        thread_root_id = %row.payload.thread_root_id,
+                        target = %row.payload.target_expert_ref,
+                        attempts = new_attempts,
+                        "Queued expert forward exhausted or permanently refused ({err}); posting failure notice"
+                    );
                     store.record_forward_retry_pending(&row.payload, row_now_secs, new_attempts)?;
                     if !store.has_forward_failure_notice_sent(&row.payload.claim_id)? {
                         store.mark_forward_failure_notice_sent(
                             &row.payload.claim_id,
                             row_now_secs,
                         )?;
-                        matrix
+                        if let Err(notice_err) = matrix
                             .send_notice(
                                 &row.payload.room_id,
                                 Some(&row.payload.thread_root_id),
                                 FORWARD_FAILURE_NOTICE,
                                 Some(&row.payload.sender_mxid),
                             )
-                            .await?;
+                            .await
+                        {
+                            tracing::warn!(
+                                event_id = %row.payload.claim_id,
+                                room_id = %row.payload.room_id,
+                                "Failed to send expert forward failure notice: {notice_err}"
+                            );
+                        }
                         let dm_text = format!(
                             "[matrix-xmsg] Expert forward failed after {} attempt(s) in room {} thread {}: {}",
                             new_attempts, row.payload.room_id, row.payload.thread_root_id, err
                         );
-                        let _ = matrix.send_dm(&config.owner_mxid, &dm_text).await;
+                        if let Err(dm_err) = matrix.send_dm(&config.owner_mxid, &dm_text).await {
+                            tracing::warn!(
+                                event_id = %row.payload.claim_id,
+                                "Failed to DM owner about expert forward failure: {dm_err}"
+                            );
+                        }
                     }
                     if let Some(clocks) = row_clocks.as_deref_mut() {
                         clocks.remove(&row.event_id);
                     }
                 } else {
+                    let next_backoff_secs = forward_retry_backoff_secs(new_attempts);
+                    tracing::warn!(
+                        event_id = %row.payload.claim_id,
+                        room_id = %row.payload.room_id,
+                        thread_root_id = %row.payload.thread_root_id,
+                        target = %row.payload.target_expert_ref,
+                        attempt = new_attempts,
+                        next_backoff_secs,
+                        "Queued expert forward retry refused ({err}); scheduling next retry"
+                    );
                     store.record_forward_retry_pending(&row.payload, row_now_secs, new_attempts)?;
                     if is_no_listener_error(&err) {
                         react_no_listener_once(matrix, store, &row.payload).await?;
