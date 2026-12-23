@@ -1485,6 +1485,143 @@ async fn exhaustion_sends_owner_dm_even_when_room_notice_errors() {
         .contains("Expert forward failed after 2 attempt(s)"));
 }
 
+#[tokio::test]
+async fn bitstream_config_shape_spawns_retry_and_logs_attempt_within_sweep_interval() {
+    use matrix_xmsg::bot::run_forward_retry_worker;
+    use matrix_xmsg::config::{GuardFailureMode, RoomRoute};
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct LogGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
+        type Writer = LogGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogGuard(self.0.clone())
+        }
+    }
+
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+
+    let logs = SharedLogWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+
+    let mut cfg = config();
+    cfg.admission = Admission::Public;
+    cfg.guard_failure_mode = GuardFailureMode::Closed;
+    cfg.inbox_retry_budget = 10;
+    cfg.screen_mentions = true;
+    cfg.screen_solicited = true;
+    cfg.reply_controls = false;
+    cfg.forward_retry_window_secs = 86_400;
+    cfg.room_routes.insert(
+        ROOM.to_string(),
+        RoomRoute {
+            expert_ref: Some("genie-support".to_string()),
+            ..Default::default()
+        },
+    );
+    let cfg = Arc::new(cfg);
+
+    let store = Arc::new(Store::new_in_memory().unwrap());
+    let matrix = Arc::new(MockMatrixClient::default());
+    let xmsg = Arc::new(TransientExpertXmsg::new_refusing("not_found"));
+    let guard = MockGuardClient::with_verdict("allow", "", "@genie hello");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let worker = tokio::spawn(
+        run_forward_retry_worker(
+            cfg.clone(),
+            matrix.clone(),
+            xmsg.clone(),
+            store.clone(),
+            shutdown_rx,
+        )
+        .with_subscriber(subscriber),
+    );
+
+    let ev = IncomingMatrixEvent {
+        room_id: ROOM.to_string(),
+        event_id: "$ev_bitstream_not_found".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie hello".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: EVENT_MS,
+        thread_root_id: None,
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    let outcome = handle_incoming_event_with_guard(
+        &ev,
+        &[],
+        &cfg,
+        matrix.as_ref(),
+        xmsg.as_ref(),
+        &guard,
+        &store,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Pending);
+
+    // Wait past the 5s initial backoff + 1s sweep interval.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(xmsg.attempts_for("genie-support") >= 2);
+    assert!(xmsg.delivered_for("genie-support").is_empty());
+
+    let snapshot = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        snapshot.contains("Retrying queued expert forward"),
+        "expected retry attempt log, got:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("Queued expert forward retry refused"),
+        "expected retry refusal log, got:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("target=genie-support"),
+        "expected genie-support target in logs, got:\n{snapshot}"
+    );
+
+    xmsg.register_expert();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(xmsg.delivered_for("genie-support").len(), 1);
+
+    let snapshot = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        snapshot.contains("Queued expert forward delivered on retry"),
+        "expected retry delivery log, got:\n{snapshot}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = worker.await;
+}
+
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;
