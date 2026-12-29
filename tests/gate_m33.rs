@@ -2009,6 +2009,146 @@ mod real_xmsg_oracle_f {
     }
 }
 
+#[tokio::test]
+async fn test_context_edit_event_id_uses_resolved_target_id_for_store_reply_and_before() {
+    let store = Store::new_in_memory().unwrap();
+    let config = test_config();
+    let matrix = MockMatrixClient::default();
+    let xmsg = MockXmsg::default();
+    let guard = MockGuard::default();
+    let room_msgs: Vec<EventMessage> = Vec::new();
+
+    let room_id = "!support:example.org";
+    let parent_msg = EventMessage {
+        event_id: "$parent".to_string(),
+        sender_mxid: "@bob:example.org".to_string(),
+        timestamp_ms: 900_000,
+        body: "parent message".to_string(),
+        thread_root_id: None,
+    };
+    let orig_msg = EventMessage {
+        event_id: "$orig".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        timestamp_ms: 1_000_000,
+        body: "edited body".to_string(),
+        thread_root_id: None,
+    };
+    let r_before = EventMessage {
+        event_id: "$r_before".to_string(),
+        sender_mxid: "@bob:example.org".to_string(),
+        timestamp_ms: 950_000,
+        body: "room line before original".to_string(),
+        thread_root_id: None,
+    };
+    let r_between = EventMessage {
+        event_id: "$r_between".to_string(),
+        sender_mxid: "@bob:example.org".to_string(),
+        timestamp_ms: 1_002_000,
+        body: "room line after original".to_string(),
+        thread_root_id: None,
+    };
+
+    matrix
+        .canned_events
+        .lock()
+        .unwrap()
+        .insert("$parent".to_string(), parent_msg.clone());
+    // Simulate fetch_event_with_reply_target resolving edit ID "$edit1" to orig_msg ("$orig")
+    // without a bundled reply target, so bot.rs must fall back to store under "$orig".
+    matrix
+        .canned_events
+        .lock()
+        .unwrap()
+        .insert("$edit1".to_string(), orig_msg.clone());
+    matrix
+        .canned_history
+        .lock()
+        .unwrap()
+        .extend([parent_msg, r_before, orig_msg, r_between]);
+
+    store
+        .record_event_reply_target(room_id, "$orig", "$parent")
+        .unwrap();
+
+    let ev = IncomingMatrixEvent {
+        room_id: room_id.to_string(),
+        event_id: "$trig_ctx".to_string(),
+        sender_mxid: "@alice:example.org".to_string(),
+        body: "@genie check context".to_string(),
+        formatted_body: None,
+        mentions: Some(vec!["@genie:example.org".to_string()]),
+        timestamp_ms: 2_000_000,
+        thread_root_id: None,
+        replaces_event_id: None,
+        in_reply_to_event_id: None,
+        is_falling_back: false,
+    };
+    handle_incoming_event_with_guard(
+        &ev, &room_msgs, &config, &matrix, &xmsg, &guard, &store, None,
+    )
+    .await
+    .unwrap();
+    let fwd_id = "01M33FWD000001";
+    let mut inbox = MockInbox::default();
+
+    // 1. scope: "event" with "$edit1" must look up reply target in store under "$orig", not "$edit1"
+    let req_event = SvcDelivery {
+        in_reply_to: Some(fwd_id.to_string()),
+        message_id: "01M33EDIT_EVT".to_string(),
+        from_name: "claude".to_string(),
+        origin: bound_origin(),
+        text: json!({
+            "context": {
+                "scope": "event",
+                "event": "$edit1"
+            }
+        })
+        .to_string(),
+        envelope: String::new(),
+    };
+    let out_evt = handle_inbox_delivery_with_guard(
+        &req_event, &config, &matrix, &store, &xmsg, &guard, &mut inbox, 2005,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_evt, BotOutcome::ContextAnswered);
+    let rep_evt = xmsg.replies.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        rep_evt.contains("parent message"),
+        "store reply target lookup must use resolved target_msg.event_id ($orig): {rep_evt}"
+    );
+    assert!(rep_evt.contains("edited body"), "{rep_evt}");
+
+    // 2. scope: "room" with before: "$edit1" must use original's timestamp_ms (1_000_000)
+    let req_room = SvcDelivery {
+        in_reply_to: Some(fwd_id.to_string()),
+        message_id: "01M33EDIT_ROOM".to_string(),
+        from_name: "claude".to_string(),
+        origin: bound_origin(),
+        text: json!({
+            "context": {
+                "scope": "room",
+                "before": "$edit1",
+                "limit": 10
+            }
+        })
+        .to_string(),
+        envelope: String::new(),
+    };
+    let out_room = handle_inbox_delivery_with_guard(
+        &req_room, &config, &matrix, &store, &xmsg, &guard, &mut inbox, 2006,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_room, BotOutcome::ContextAnswered);
+    let rep_room = xmsg.replies.lock().unwrap().last().unwrap().1.clone();
+    assert!(rep_room.contains("room line before original"), "{rep_room}");
+    assert!(
+        !rep_room.contains("room line after original"),
+        "before=<edit_id> must use original timestamp: {rep_room}"
+    );
+}
+
 #[path = "common/replies.rs"]
 mod replies;
 use matrix_xmsg::xmsg::ReplyOutcome;

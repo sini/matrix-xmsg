@@ -1271,6 +1271,48 @@ async fn parse_fetched_timeline_item(
     Some((item, had_bundled_replacement))
 }
 
+async fn resolve_fetched_item<FetchItem, FetchLatest, FetchItemFut, FetchLatestFut>(
+    initial: Option<(ParsedTimelineItem, bool)>,
+    fetch_item: FetchItem,
+    fetch_latest_body: FetchLatest,
+) -> Option<(EventMessage, Option<String>)>
+where
+    FetchItem: FnOnce(String) -> FetchItemFut,
+    FetchItemFut: std::future::Future<Output = Option<(ParsedTimelineItem, bool)>>,
+    FetchLatest: FnOnce(String, String) -> FetchLatestFut,
+    FetchLatestFut: std::future::Future<Output = Option<String>>,
+{
+    let (mut msg, reply_to, had_bundled, repl_fallback) = match initial {
+        Some((ParsedTimelineItem::Message(msg, reply_to), had_bundled)) => {
+            (msg, reply_to, had_bundled, None)
+        }
+        Some((ParsedTimelineItem::Replacement(repl), _)) => {
+            match fetch_item(repl.target_event_id).await {
+                Some((ParsedTimelineItem::Message(msg, reply_to), had_bundled))
+                    if msg.sender_mxid == repl.sender_mxid =>
+                {
+                    (msg, reply_to, had_bundled, Some(repl.new_body))
+                }
+                _ => return None,
+            }
+        }
+        None => return None,
+    };
+
+    if !had_bundled && !msg.is_undecryptable() {
+        if let Some(new_body) =
+            fetch_latest_body(msg.event_id.clone(), msg.sender_mxid.clone()).await
+        {
+            msg.body = new_body;
+        } else if let Some(fallback_body) = repl_fallback {
+            if !fallback_body.is_empty() {
+                msg.body = fallback_body;
+            }
+        }
+    }
+    Some((msg, reply_to))
+}
+
 async fn fetch_latest_replacement_body(
     room: &matrix_sdk::Room,
     target_event_id: &str,
@@ -1737,21 +1779,8 @@ impl MatrixClient for MatrixSdkClient {
             None => return Ok(None),
         };
 
-        match room.event(e_id, None).await {
-            Ok(timeline_event) => match parse_fetched_timeline_item(&room, timeline_event).await {
-                Some((ParsedTimelineItem::Message(mut msg, reply_to), had_bundled)) => {
-                    if !had_bundled && !msg.is_undecryptable() {
-                        if let Some(new_body) =
-                            fetch_latest_replacement_body(&room, &msg.event_id, &msg.sender_mxid)
-                                .await
-                        {
-                            msg.body = new_body;
-                        }
-                    }
-                    Ok(Some((msg, reply_to)))
-                }
-                _ => Ok(None),
-            },
+        let initial = match room.event(e_id, None).await {
+            Ok(timeline_event) => parse_fetched_timeline_item(&room, timeline_event).await,
             Err(e) => {
                 tracing::debug!(
                     "Failed to fetch event {} in room {}: {}",
@@ -1759,9 +1788,36 @@ impl MatrixClient for MatrixSdkClient {
                     room_id,
                     e
                 );
-                Ok(None)
+                return Ok(None);
             }
-        }
+        };
+
+        let room_for_target = room.clone();
+        let room_id_log = room_id.to_string();
+        Ok(resolve_fetched_item(
+            initial,
+            |target_id| async move {
+                let Ok(target_eid) = <&EventId>::try_from(target_id.as_str()) else {
+                    return None;
+                };
+                match room_for_target.event(target_eid, None).await {
+                    Ok(ev) => parse_fetched_timeline_item(&room_for_target, ev).await,
+                    Err(e) => {
+                        tracing::debug!(
+                            "Failed to fetch replacement target {} in room {}: {}",
+                            target_id,
+                            room_id_log,
+                            e
+                        );
+                        None
+                    }
+                }
+            },
+            |msg_id, sender_mxid| async move {
+                fetch_latest_replacement_body(&room, &msg_id, &sender_mxid).await
+            },
+        )
+        .await)
     }
 
     async fn fetch_original_event_body(
@@ -2537,5 +2593,230 @@ mod tests {
         let c3 = build_notice_content("Attention @room!", None);
         let val3 = serde_json::to_value(&c3).unwrap();
         assert!(val3["m.mentions"]["room"].is_null() || val3["m.mentions"]["room"] == false);
+    }
+
+    fn parse_raw_sync_event(json: serde_json::Value) -> ParsedTimelineItem {
+        let ev: matrix_sdk::ruma::events::AnySyncTimelineEvent =
+            serde_json::from_value(json).expect("valid AnySyncTimelineEvent JSON");
+        parse_timeline_item(ev).expect("parsed timeline item")
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fetched_item_replacement_single_edit() {
+        let orig_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$orig",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "original body",
+                "m.relates_to": {
+                    "m.in_reply_to": { "event_id": "$parent" }
+                }
+            }
+        }));
+        let edit_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_005_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* edited body",
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "edited body"
+                },
+                "m.relates_to": {
+                    "rel_type": "m.replace",
+                    "event_id": "$orig"
+                }
+            }
+        }));
+
+        let res = resolve_fetched_item(
+            Some((edit_item, false)),
+            |target_id| async move {
+                assert_eq!(target_id, "$orig");
+                Some((orig_item, false))
+            },
+            |msg_id, sender| async move {
+                assert_eq!(msg_id, "$orig");
+                assert_eq!(sender, "@alice:example.org");
+                Some("edited body".to_string())
+            },
+        )
+        .await;
+
+        let (msg, reply_to) = res.expect("edit ID should resolve to original message");
+        assert_eq!(msg.event_id, "$orig");
+        assert_eq!(msg.body, "edited body");
+        assert_eq!(msg.timestamp_ms, 1_000_000);
+        assert_eq!(reply_to.as_deref(), Some("$parent"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fetched_item_replacement_two_edits_returns_latest_body() {
+        let orig_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$orig",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "original body",
+                "m.relates_to": {
+                    "m.in_reply_to": { "event_id": "$parent" }
+                }
+            }
+        }));
+        let edit1_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_005_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* first edit",
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "first edit"
+                },
+                "m.relates_to": {
+                    "rel_type": "m.replace",
+                    "event_id": "$orig"
+                }
+            }
+        }));
+
+        let res = resolve_fetched_item(
+            Some((edit1_item, false)),
+            |target_id| async move {
+                assert_eq!(target_id, "$orig");
+                Some((orig_item, false))
+            },
+            |_, _| async move { Some("second edit".to_string()) },
+        )
+        .await;
+
+        let (msg, reply_to) = res.expect("edit1 should resolve to original with latest edit2 body");
+        assert_eq!(msg.event_id, "$orig");
+        assert_eq!(msg.body, "second edit");
+        assert_eq!(reply_to.as_deref(), Some("$parent"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fetched_item_replacement_different_sender_refused() {
+        let orig_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$orig",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "alice original"
+            }
+        }));
+        let spoof_edit = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit_bob",
+            "sender": "@bob:example.org",
+            "origin_server_ts": 1_005_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* bob spoof",
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "bob spoof"
+                },
+                "m.relates_to": {
+                    "rel_type": "m.replace",
+                    "event_id": "$orig"
+                }
+            }
+        }));
+
+        let res = resolve_fetched_item(
+            Some((spoof_edit, false)),
+            |_| async move { Some((orig_item, false)) },
+            |_, _| async move { None },
+        )
+        .await;
+
+        assert!(
+            res.is_none(),
+            "replacement by different sender must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fetched_item_replacement_target_is_replacement_refused() {
+        let edit2_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit2",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_006_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* second edit",
+                "m.new_content": { "msgtype": "m.text", "body": "second edit" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$edit1" }
+            }
+        }));
+        let edit1_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_005_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* first edit",
+                "m.new_content": { "msgtype": "m.text", "body": "first edit" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" }
+            }
+        }));
+
+        let res = resolve_fetched_item(
+            Some((edit2_item, false)),
+            |_| async move { Some((edit1_item, false)) },
+            |_, _| async move { None },
+        )
+        .await;
+
+        assert!(
+            res.is_none(),
+            "one hop only: target that is itself a Replacement must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fetched_item_unknown_or_missing_target_refused() {
+        let res_unknown =
+            resolve_fetched_item(None, |_| async move { None }, |_, _| async move { None }).await;
+        assert!(res_unknown.is_none(), "unknown event ID must return None");
+
+        let edit_item = parse_raw_sync_event(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_005_000,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* edited body",
+                "m.new_content": { "msgtype": "m.text", "body": "edited body" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$missing" }
+            }
+        }));
+        let res_missing = resolve_fetched_item(
+            Some((edit_item, false)),
+            |_| async move { None },
+            |_, _| async move { None },
+        )
+        .await;
+        assert!(
+            res_missing.is_none(),
+            "edit whose target is missing must return None"
+        );
     }
 }

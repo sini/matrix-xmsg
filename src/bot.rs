@@ -3527,7 +3527,7 @@ async fn handle_context_request<I: SvcInbox + ?Sized>(
 
                 let reply_to_id = match fetched_reply_to {
                     Some(rt) => Some(rt),
-                    None => store.get_event_reply_target(&forward.room_id, event_id)?,
+                    None => store.get_event_reply_target(&forward.room_id, &target_msg.event_id)?,
                 };
 
                 // §3.2: one message, plus the message it replies to (never a whole thread)
